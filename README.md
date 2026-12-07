@@ -1,23 +1,32 @@
-# ir-forensic-analysis
+﻿# ir-forensic-analysis
 
-> 应急响应取证分析 Skill — 静态取证包深度分析，覆盖 11 大检测维度，支持多源威胁情报自动交叉分析 + MITRE ATT&CK 映射 + 因果链攻击路径复盘
+> 应急响应取证分析 Skill — 静态取证包深度分析，覆盖 15 大检测维度，支持多源威胁情报自动交叉分析 + MITRE ATT&CK 映射 + 因果链攻击路径复盘
 
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-[![Skill](https://img.shields.io/badge/skill-4.5.5-blue)](CHANGELOG.md)
+[![Skill](https://img.shields.io/badge/skill-5.12.0-blue)](CHANGELOG.md)
 [![Collector](https://img.shields.io/badge/collector-5.4.0-green)](CHANGELOG.md)
 
 ## 简介
 
 `ir-forensic-analysis` 是一个面向应急响应场景的自动化取证分析工具集，包含：
 
-- **分析引擎** — SKILL.md 驱动的 LLM 14 维深度分析
+- **分析引擎** — SKILL.md 驱动的 LLM 15 维深度分析
 - **Windows 采集脚本** — `IR_Collect_v5.4_GUI.exe` / `IR_Collect_v5.4.ps1`（默认深度取证，含 `-Target`、内存转储、日志恢复，PS4 兼容）+ `IR_Collect_PS2_GUI(老系统).exe`（PowerShell 2.0 精简版），管理员运行
 - **Linux 采集脚本** — `who.sh`（司稽 v8.1，sudo 运行）
 - **macOS 采集脚本** — `mac_collect.sh` v2.1（兼容 10.15+ / Intel+Apple Silicon，覆盖系统、网络、进程、持久化、账号、浏览器、日志、安全配置）
 - **威胁情报模块** — 多源自动交叉分析（微步/OTX/URLhaus/VT/CVERC/AbuseIPDB/Pulsedive/URLScan/ThreatFox 等）
-- **检测规则库** — JSON + YARA，含银狐专项 40 条规则 / 28886 恶意域名 / 451 IP / 51 哈希
+- **检测规则库** — JSON + YARA，含银狐专项 40 条规则 / 28889 恶意域名 / 452 IP / 51 哈希
 
-## v5.4 更新说明（当前发布）
+## v5.12 更新说明（当前发布）
+
+- **银狐 2026Q4 合法签名远控检测**：依据科恩实验室报告，检测重心从哈希/签名转向**包装结构与配置**
+- 采集器新增 5 类排查：LSA 认证包注入 / 凭据提供程序伪装 / 伪装服务（Rd_Service、版本号服务名）/ 成对不透明载荷（patch.dat+patch.resources）/ 静默 MSI 安装
+- YARA +2 条结构规则（`LegitRMM_Sideload_Dropper_Structure`、`LegitRMM_Repacked_Installer_Relay`），域名轮换后仍有效
+- 分析器新增第 15 维 `silverfox_rmm`
+- **采集器修复**：浏览器锁库用 esentutl 三级降级 + WAL/SHM 一并采集（不关浏览器也能采全）；内存 dump 用 OpenProcess 提权并计入 manifest
+- 完整历史见 [CHANGELOG.md](CHANGELOG.md)
+
+## v5.4 更新说明
 
 - 采集器默认即深度模式（Amcache/Shimcache/BAM/Prefetch/SRUM/跳转列表/扩展日志/浏览器深层），不再提供快速快照档位
 - 新增 `-CaptureDeletedProcessMemory`：对非常驻系统进程做全内存转储（`MiniDumpWithFullMemory`），带 `ImageDeleted` 标记，默认关闭
@@ -160,7 +169,7 @@ sudo ./assets/mac_collect.sh
 帮我分析这个 IR.zip
 ```
 
-AI 自动解压 → 数据预处理（timeline + Sigma + 情报查询）→ 14 维逐维分析 → 输出结构化报告。
+AI 自动解压 → 数据预处理（timeline + Sigma + 情报查询）→ 15 维逐维分析 → 输出结构化报告。
 
 ### 3. 命令行分析（可选）
 
@@ -177,7 +186,7 @@ cp config/threat_intel.json.example config/threat_intel.json
 # 编辑 config/threat_intel.json 填入你的 API Key，或直接设置 TI_* 环境变量
 ```
 
-## 11 大检测维度
+## 15 大检测维度
 
 | # | 维度 | ATT&CK |
 |---|------|--------|

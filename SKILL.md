@@ -1,4 +1,4 @@
----
+﻿---
 name: ir-forensic-analysis
 description: >
   应急响应取证分析。自动解压分析 Linux/Windows 取证包（IR.tar.gz / IR.zip），
@@ -7,7 +7,7 @@ description: >
 license: MIT
 metadata:
   author: OpenClaw
-  version: "5.11.0"
+  version: "5.12.0"
   category: security-forensics
   language: zh-CN
 ---
@@ -57,7 +57,7 @@ _derived/            ← 所有派生结果统一放这里，不动原始证据
    ├─ browser/ artifacts/ config/ accounts/ persistence_exports/
    ├─ filesystem/ srum/ evtx/ prefetch/ jumplist/ amcache/
    ▼
-analyze_forensics.py → 14 维检测 → incident_report.md + report_summary.json（Schema v2）
+analyze_forensics.py → 15 维检测 → incident_report.md + report_summary.json（Schema v2）
 ```
 
 - 单独重跑派生解析：`python scripts/parsers_registry.py <解压目录> [--only evtx,config] [--force]`
@@ -480,7 +480,7 @@ mkdir -p /tmp/ir_extracted && cd /tmp/ir_extracted && unzip -o IR.zip
 
 ## 数据预处理增强（v3.4.0）
 
-> 在进入 14 维分析之前，先对原始数据进行一次预处理。这能极大提升分析效率，**不等同于跳过维度分析**——预处理的结果会注入到每个维度的检查中。
+> 在进入 15 维分析之前，先对原始数据进行一次预处理。这能极大提升分析效率，**不等同于跳过维度分析**——预处理的结果会注入到每个维度的检查中。
 
 ### ① 事件归一化（跨维度关联基础）
 
@@ -491,7 +491,7 @@ mkdir -p /tmp/ir_extracted && cd /tmp/ir_extracted && unzip -o IR.zip
 {"time":"2026-05-20T14:25:01","type":"network_connect","pid":6200,"local":"192.168.1.100:49157","remote":"45.33.32.156:6666","state":"ESTABLISHED","severity":"high"}
 ```
 
-**在 14 维分析中**，优先引用归一化事件，而不是从零读原始文件。例如分析维度1（可疑进程）时，直接看 timeline 中所有 `type=process_create` 的事件，而不是去 tasklist.csv 里逐行看。
+**在 15 维分析中**，优先引用归一化事件，而不是从零读原始文件。例如分析维度1（可疑进程）时，直接看 timeline 中所有 `type=process_create` 的事件，而不是去 tasklist.csv 里逐行看。
 
 > **如何做**：解包后，提取 process_tree.csv、netstat_ano.txt、powershell_scriptblock.txt 等关键文件，将相关信息拼成一张"事件表"。**不需要额外脚本**，LLM 直接在思考过程中完成。
 
@@ -608,7 +608,7 @@ Hash 查询：微步 → OTX → VT → CVERC → MalwareBazaar → ThreatFox �
 - 维度4 看到 45.33.32.156:6666 外联 → 去实体图看哪个进程连的
 - 维度7 看到 SMB 外联 → 去实体图看进程是谁衍生的
 
-> **不分步做**：归一化 → Sigma → 威胁情报 → 实体图 → 进入 14 维分析。所有预处理在 LLM 思考过程中完成，不需要额外脚本。
+> **不分步做**：归一化 → Sigma → 威胁情报 → 实体图 → 进入 15 维分析。所有预处理在 LLM 思考过程中完成，不需要额外脚本。
 
 ---
 
