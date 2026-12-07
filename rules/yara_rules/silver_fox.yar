@@ -193,3 +193,59 @@ rule Silver_Fox_Multi_Stage_Loader {
     condition:
         $sync_create or ($user_data_svc) or (2 of ($runas, $shell_exec, $virtual_alloc, $create_mutex, $set_shutdown, $ctrl_handler))
 }
+
+
+/* ============================================================
+ * 银狐 2026Q4 新增：合法签名远控的包装结构检测
+ * 来源：腾讯科恩实验室《戳破合法的面具》(2026-11)
+ * 检测结构而非哈希，域名轮换后仍有效
+ * ============================================================ */
+
+rule LegitRMM_Sideload_Dropper_Structure
+{
+    meta:
+        description = "真签名宿主与无签名同名动态链接库共现，并带成对同尺寸不透明数据文件"
+        severity = "high"
+        reference = "银狐 ScreenConnect 批次 2026Q4"
+    strings:
+        $dll  = "SqlSetupBootstrapper.dll" ascii
+        $exp1 = "EnforceSetupPreReqs" ascii
+        $exp2 = "ExecuteNativeSetupCleanUp" ascii
+        $api1 = "GetTempFileNameW" ascii
+        $api2 = "GetSystemDirectoryW" ascii
+        $mingw = "libgcc_s_dw2-1.dll" ascii
+    condition:
+        uint16(0) == 0x5A4D
+        and filesize < 200KB
+        and $dll and $exp1 and $exp2
+        and 2 of ($api1, $api2)
+        and $mingw
+        and uint32(uint32(0x3c) + 24 + 112 + 32) == 0
+        and uint32(uint32(0x3c) + 24 + 112 + 36) == 0
+}
+
+rule LegitRMM_Repacked_Installer_Relay
+{
+    meta:
+        description = "还原后的 MSI 装入商业远控并绑定自建中继（无人值守+访客认证）"
+        severity = "critical"
+        reference = "银狐 ScreenConnect 批次 2026Q4"
+    strings:
+        $cfb  = { D0 CF 11 E0 A1 B1 1A E1 }
+        $sc1  = "ScreenConnect.ClientService" ascii
+        $sc2  = "ScreenConnect.WindowsAuthenticationPackage" ascii
+        $sc3  = "ScreenConnect.WindowsCredentialProvider" ascii
+        $r1   = "e=Access" ascii
+        $r2   = "y=Guest" ascii
+        $p1   = "Authentication Packages" ascii
+        $p2   = "ClientLaunchParametersConstraint" wide
+    condition:
+        $cfb at 0
+        and filesize < 20MB
+        and 2 of ($sc1, $sc2, $sc3)
+        and $r1 and $r2
+        and $p1 and $p2
+}
+
+/* RdViewer 批次可用资源名集合 {CFGINI,DISKMGR,HOSTDAT,RDSERVICE}
+ * + 落盘目录 C:\ProgramData\host\ + 服务名 Rd_Service 共现做等价筛查 */

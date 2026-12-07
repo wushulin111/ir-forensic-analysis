@@ -930,3 +930,30 @@ etstat_new_connections.txt，对比检测延时触发的 C2 外连
 
 ### 实测
 14 维、**61 条发现**、评分 36；11 个解析器全部成功；冷跑 68s
+
+## v5.12.0（2026-12-07）
+
+**银狐 2026Q4 新战术检测：合法签名远控的包装结构排查（只增不删）**
+
+依据腾讯科恩实验室《戳破合法的面具》，新增：
+
+### 采集器（IR_Collect_v5.4.ps1，+32 行，只增）
+- 3b-1 LSA Authentication Packages 排查（认证包注入）
+- 3b-2 Credential Providers 排查（锁屏凭据劫持）
+- 3b-3 伪装服务排查（Rd_Service / 版本号服务名 / ProgramData\host / Visual C++）
+- 3b-4 成对同尺寸不透明文件（patch.dat / patch.resources）
+- 3b-5 静默安装命令行（msiexec /qn 指向临时目录）
+
+### 规则
+- `silver_fox.yar` +2 条：LegitRMM_Sideload_Dropper_Structure / LegitRMM_Repacked_Installer_Relay（编译通过，共 11 条）
+- `ioc_library.json` +3 域名 +1 网段：84393005.xyz / 65888888.xyz / 442.fast-ports.com / 118.25.0.0/16
+
+### 分析器（analyze_forensics.py，只增）
+- 新增第 15 维 `silverfox_rmm`：`analyze_silverfox_rmm()`，读采集器新产物，5 类检测
+- 合成包验证：5 条检测全部正确触发
+
+### 文档
+- SKILL.md 追加处置顺序章节（先改 LSA 认证包再清服务，否则影响登录）
+
+### 验证
+- 真实包回归：15 维、82 发现、评分 40（与优化前一致，无回归）

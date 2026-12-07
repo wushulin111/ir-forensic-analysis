@@ -194,7 +194,8 @@ class ForensicAnalyzer:
             "ransomware_indicators": [],
             "browser_traces": [],
             "artifact_traces": [],
-            "evtx_traces": []
+            "evtx_traces": [],
+            "silverfox_rmm": [],
         }
         self.timeline = []
         self.ioc_extracted = {
@@ -1170,6 +1171,90 @@ class ForensicAnalyzer:
         ("srum", "srum_summary.json"),
     ]
 
+    # ============ 银狐 2026Q4：合法签名远控的检测（只增） ============
+    def analyze_silverfox_rmm(self):
+        """读采集器新增的 3_persistence 排查产物，检测被改配的合法远控。"""
+        P = self.extracted_path / "3_persistence"
+
+        def read(name):
+            f = P / name
+            if not f.is_file():
+                return ""
+            try:
+                return f.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                return ""
+
+        # 1) LSA 认证包注入：出现 msv1_0 之外的第三方 DLL/绝对路径
+        lsa = read("lsa_authentication_packages.txt")
+        if lsa.strip():
+            bad = [l for l in lsa.splitlines()
+                   if l.strip() and "msv1_0" not in l.lower() and
+                   (".dll" in l.lower() or ":\\" in l)]
+            if bad:
+                self.findings["silverfox_rmm"].append({
+                    "name": f"LSA 认证包被注入第三方模块（{len(bad)} 个）",
+                    "type": "lsa_auth_package",
+                    "evidence": "；".join(x.strip()[:80] for x in bad[:3]),
+                    "risk_level": "high",
+                    "reason": "Authentication Packages 出现非系统默认 DLL，银狐 ScreenConnect 批次用于跨重启留存凭据",
+                    "confidence": 0.8, "mitre_attack": "T1547.002", "tag": "fox_tag",
+                })
+
+        # 2) Credential Provider 注入：Visual C++ / ScreenConnect
+        cp = read("credential_providers.txt")
+        if cp.strip() and ("Visual C++" in cp or "ScreenConnect" in cp):
+            self.findings["silverfox_rmm"].append({
+                "name": "锁屏凭据提供程序疑似伪装注入",
+                "type": "credential_provider",
+                "evidence": "；".join(l.strip()[:80] for l in cp.splitlines()
+                                     if "Visual C++" in l or "ScreenConnect" in l)[:300],
+                "risk_level": "high",
+                "reason": "Credential Providers 中出现伪装成系统组件的第三方模块",
+                "confidence": 0.8, "mitre_attack": "T1547.002", "tag": "fox_tag",
+            })
+
+        # 3) 伪装服务：Rd_Service / 版本号服务名 / ProgramData\host / Visual C++
+        svc = read("suspicious_rmm_services.txt")
+        if svc.strip() and "Name" in svc:  # Format-List 有内容
+            lines_svc = [l for l in svc.splitlines()
+                         if any(k in l for k in ("Rd_Service", "ProgramData", "Visual C++"))]
+            if lines_svc:
+                self.findings["silverfox_rmm"].append({
+                    "name": f"发现疑似银狐合法远控伪装服务（{len(lines_svc)} 条）",
+                    "type": "fake_rmm_service",
+                    "evidence": "；".join(x.strip()[:80] for x in lines_svc[:3]),
+                    "risk_level": "high",
+                    "reason": "服务名/路径符合银狐 RdViewer/ScreenConnect 改配特征",
+                    "confidence": 0.75, "mitre_attack": "T1543.003", "tag": "fox_tag",
+                })
+
+        # 4) 成对不透明文件
+        opq = read("opaque_paired_files.txt")
+        if opq.strip() and "FullName" in opq:
+            self.findings["silverfox_rmm"].append({
+                "name": "发现成对同尺寸不透明载荷文件（ScreenConnect 侧加载特征）",
+                "type": "opaque_pairs",
+                "evidence": "；".join(l.strip()[:90] for l in opq.splitlines() if ".\\" in l or ":\\" in l)[:300],
+                "risk_level": "high",
+                "reason": "patch.dat/patch.resources 成对同尺寸，4字节异或还原 MSI",
+                "confidence": 0.7, "mitre_attack": "T1574.001", "tag": "fox_tag",
+            })
+
+        # 5) 静默安装
+        msi = read("silent_msiexec.txt")
+        if msi.strip() and "msiexec" in msi.lower():
+            self.findings["silverfox_rmm"].append({
+                "name": "发现指向临时目录的静默 MSI 安装",
+                "type": "silent_msiexec",
+                "evidence": "；".join(l.strip()[:90] for l in msi.splitlines()
+                                     if "msiexec" in l.lower())[:300],
+                "risk_level": "medium",
+                "reason": "msiexec /qn 且 MSI 在临时目录，符合银狐静默装入远控特征",
+                "confidence": 0.65, "mitre_attack": "T1218", "tag": "fox_tag",
+            })
+
+
     def analyze_security_config(self):
         """汇总所有派生解析器产出的 findings（config/accounts/注册表导出/文件系统/SRUM）。"""
         from parsers_registry import resolve_dir as _resolve_dir
@@ -1672,6 +1757,7 @@ class ForensicAnalyzer:
             "browser_traces": "browser",
             "artifact_traces": "artifact",
             "evtx_traces": "evtx",
+            "silverfox_rmm": "silverfox",
         }
         findings = []
         actions = {"critical": [], "high": [], "medium": [], "low": []}
@@ -2255,6 +2341,7 @@ class ForensicAnalyzer:
                 "browser": self.analyze_browser,
                 "artifact": self.analyze_artifacts,
                 "evtx": self.analyze_evtx,
+                "silverfox": self.analyze_silverfox_rmm,
                 "config": self.analyze_security_config
             }
             for cat in categories:
@@ -2275,6 +2362,7 @@ class ForensicAnalyzer:
             self.analyze_browser()
             self.analyze_artifacts()
             self.analyze_evtx()
+            self.analyze_silverfox_rmm()
             self.analyze_security_config()
 
         self.generate_report(output_dir)
