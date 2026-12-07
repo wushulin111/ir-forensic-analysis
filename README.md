@@ -280,6 +280,16 @@ ir-forensic-analysis/
 **已知缺陷**：脚本末尾 `Get-ChildItem $dir -Recurse -File` 的 `-File` 是 PowerShell 3.0+ 参数，在真 PS2 上会报错，导致 `file_manifest.csv` 为空；跑完请自行补哈希。
 
 
+## Contributors
+
+感谢以下贡献者对本项目的贡献：
+
+| 贡献者 | GitHub |
+|--------|--------|
+| 尼古丁大阳 | [@6dayang](https://github.com/6dayang) |
+
+完整名单见 [CONTRIBUTORS.md](CONTRIBUTORS.md)。
+
 ## License
 
 MIT
