@@ -1258,29 +1258,43 @@ public static class IRDumpNative {
     Write-Log "[INFO] 银狐新战术排查：LSA认证包 / 凭据提供程序 / 伪装服务 / 成对载荷 / 静默安装"
 
     # 3b-1 LSA Authentication Packages（认证包注入）
-    _ir_run "lsa-auth-packages" `
-      "(Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' -ErrorAction SilentlyContinue).'Authentication Packages'" `
-      "$P\lsa_authentication_packages.txt"
+    try {
+        $lsa = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' -ErrorAction SilentlyContinue).'Authentication Packages'
+        if ($lsa) { $lsa | Out-File "$P\lsa_authentication_packages.txt" -Encoding UTF8 } else { '(none)' | Out-File "$P\lsa_authentication_packages.txt" -Encoding UTF8 }
+        Write-Log "[OK] LSA Authentication Packages"
+    } catch { '(error) ' + $_.Exception.Message | Out-File "$P\lsa_authentication_packages.txt" -Encoding UTF8 }
 
     # 3b-2 Credential Providers（锁屏凭据劫持）
-    _ir_run "credential-providers" `
-      "Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers' -ErrorAction SilentlyContinue | ForEach-Object { \$p=\$_.PSPath; \$v=Get-ItemProperty \$p -ErrorAction SilentlyContinue; [PSCustomObject]@{GUID=\$_.PSChildName; Name=\$v.'(default)'} } | Format-Table -AutoSize" `
-      "$P\credential_providers.txt"
+    try {
+        Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers' -ErrorAction SilentlyContinue |
+            ForEach-Object { $v = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue; [PSCustomObject]@{ GUID = $_.PSChildName; Name = $v.'(default)' } } |
+            Format-Table -AutoSize | Out-File "$P\credential_providers.txt" -Encoding UTF8
+        Write-Log "[OK] Credential Providers"
+    } catch { '(error) ' + $_.Exception.Message | Out-File "$P\credential_providers.txt" -Encoding UTF8 }
 
-    # 3b-3 伪装服务：Rd_Service / 版本型号服务名 / 指向 ProgramData\host 或 Visual C++
-    _ir_run "suspicious-rmm-services" `
-      "Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Where-Object { \$_.PathName -match 'ProgramData\\host' -or \$_.PathName -match 'Microsoft Visual C\+\+' -or \$_.Name -eq 'Rd_Service' -or \$_.Name -match '^\d+\.\d+\.\d+\.\d+$' } | Select-Object Name,DisplayName,PathName,StartMode | Format-List" `
-      "$P\suspicious_rmm_services.txt"
+    # 3b-3 伪装服务：Rd_Service / 版本号服务名 / 指向 ProgramData\host 或 Visual C++
+    try {
+        Get-CimInstance Win32_Service -ErrorAction SilentlyContinue |
+            Where-Object { $_.PathName -match 'ProgramData\\host' -or $_.PathName -match 'Microsoft Visual C\+\+' -or $_.Name -eq 'Rd_Service' -or $_.Name -match '^\d+\.\d+\.\d+\.\d+$' } |
+            Select-Object Name, DisplayName, PathName, StartMode | Format-List | Out-File "$P\suspicious_rmm_services.txt" -Encoding UTF8
+        Write-Log "[OK] 伪装服务排查"
+    } catch { '(error) ' + $_.Exception.Message | Out-File "$P\suspicious_rmm_services.txt" -Encoding UTF8 }
 
     # 3b-4 成对同尺寸不透明文件（patch.dat / patch.resources，ScreenConnect 侧加载特征）
-    _ir_run "opaque-pairs" `
-      "Get-ChildItem -Path 'C:\Program Files*','C:\ProgramData*',\"\$env:TEMP\" -Recurse -Filter 'patch.*' -ErrorAction SilentlyContinue | Group-Object Length | Where-Object { \$_.Count -gt 1 -and ([\int64]\$_.Name) % 16 -eq 0 } | ForEach-Object { \$_.Group | Select-Object FullName,Length } | Format-Table -AutoSize" `
-      "$P\opaque_paired_files.txt"
+    try {
+        Get-ChildItem -Path 'C:\Program Files*', 'C:\ProgramData*', $env:TEMP -Recurse -Filter 'patch.*' -ErrorAction SilentlyContinue |
+            Group-Object Length | Where-Object { $_.Count -gt 1 -and ([int64]$_.Name % 16 -eq 0) } |
+            ForEach-Object { $_.Group | Select-Object FullName, Length } | Format-Table -AutoSize | Out-File "$P\opaque_paired_files.txt" -Encoding UTF8
+        Write-Log "[OK] 成对不透明文件排查"
+    } catch { '(error) ' + $_.Exception.Message | Out-File "$P\opaque_paired_files.txt" -Encoding UTF8 }
 
     # 3b-5 静默安装命令行（msiexec /qn /norestart，指向临时目录）
-    _ir_run "silent-msiexec" `
-      "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { \$_.Name -eq 'msiexec.exe' -and \$_.CommandLine -match '/qn|/quiet' -and \$_.CommandLine -match '\\\\Temp\\\\|\\\\AppData\\\\Local\\\\Temp' } | Select-Object ProcessId,ParentProcessId,Name,CommandLine | Format-List" `
-      "$P\silent_msiexec.txt"
+    try {
+        Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -eq 'msiexec.exe' -and $_.CommandLine -match '/qn|/quiet' -and $_.CommandLine -match '\\Temp\\|\\AppData\\Local\\Temp' } |
+            Select-Object ProcessId, ParentProcessId, Name, CommandLine | Format-List | Out-File "$P\silent_msiexec.txt" -Encoding UTF8
+        Write-Log "[OK] 静默 MSI 安装排查"
+    } catch { '(error) ' + $_.Exception.Message | Out-File "$P\silent_msiexec.txt" -Encoding UTF8 }
 
     Write-Log "[OK] 银狐新战术排查项已收集"
 
