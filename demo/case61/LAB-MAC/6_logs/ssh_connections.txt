@@ -1,0 +1,1 @@
+2026-01-03 09:00:02.181+0000 Mac sshd[27]: Accepted publickey for analyst from 192.0.2.10 port 5555

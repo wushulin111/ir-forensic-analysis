@@ -7,11 +7,12 @@
  param(
      [string]$Target = "",
      [switch]$DeepForensic,
-     [switch]$IncludeSensitive,
      [switch]$SkipFileScan,
      [switch]$IncludeSystemDirs,
-     [switch]$CaptureDeletedProcessMemory,
      [switch]$RecoverClearedLogs,
+     [switch]$CheckFileMetadata,
+     [switch]$CheckMemoryRegions,
+     [string]$TargetRules,
      [int]$ScanDepth = 5
  )
 
@@ -30,12 +31,12 @@ trap {
     try { New-Item -ItemType Directory -Force -Path 'C:\IR' -ErrorAction SilentlyContinue | Out-Null } catch {}
     try { Add-Content 'C:\IR\fatal.log' "ERROR line $errLine : $($_.Exception.Message)" -Encoding UTF8 } catch {}
     try { [System.Windows.Forms.MessageBox]::Show("错误: $($_.Exception.Message)`n行: $errLine", "IR取证 - 错误", "OK", "Error") | Out-Null } catch {}
-    exit 1
+    $global:IRCode = 1; return
 }
 
 $systemDrive = $env:SystemDrive
 $HOSTNAME = $env:COMPUTERNAME
-$TIMESTAMP = Get-Date -Format "yyyyMMdd_HHmmss"
+$TIMESTAMP = (Get-Date -Format "yyyyMMdd_HHmmss") + "_" + [Guid]::NewGuid().ToString("N").Substring(0,8)
 $BASE = Join-Path $systemDrive "IR"
 $DIR = Join-Path $BASE "IR_${HOSTNAME}_${TIMESTAMP}"
 $ZIP = Join-Path $BASE "IR_${HOSTNAME}_${TIMESTAMP}.zip"
@@ -52,7 +53,7 @@ function Write-Log {
     if ($global:logCounter -ge $global:logFlushThreshold) { Flush-Log }
 }
 function Flush-Log {
-    if ($logBuf.Length -gt 0) {
+    if ($LOG -and $logBuf.Length -gt 0) {
         Add-Content $LOG $logBuf.ToString() -Encoding UTF8 -ErrorAction SilentlyContinue
         $logBuf.Clear() | Out-Null
         $global:logCounter = 0
@@ -60,46 +61,9 @@ function Flush-Log {
 }
 
 # ---------- Elevation ----------
-function Request-Elevation {
-    $p = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
-    if (-not $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-        try {
-            $argParts = New-Object System.Collections.ArrayList
-            foreach ($k in @($PSBoundParameters.Keys)) {
-                $v = $PSBoundParameters[$k]
-                if ($v -is [System.Management.Automation.SwitchParameter]) {
-                    if ($v.IsPresent) { [void]$argParts.Add("-$k") }
-                } else {
-                    $sv = [string]$v
-                    if ($sv -match '\s') { [void]$argParts.Add("-$k `"$sv`"") }
-                    else { [void]$argParts.Add("-$k $sv") }
-                }
-            }
-            $argTail = ($argParts -join ' ')
-            $exe = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
-            $exeLeaf = [System.IO.Path]::GetFileName($exe)
-            if ($exeLeaf -match '^(?i)(powershell|pwsh)(\.exe)?$') {
-                $psExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
-                $argLine = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
-                if ($argTail) { $argLine = "$argLine $argTail" }
-                $proc = Start-Process $psExe -ArgumentList $argLine -Verb RunAs -PassThru -ErrorAction Stop
-            } else {
-                if ($argTail) {
-                    $proc = Start-Process $exe -ArgumentList $argTail -Verb RunAs -PassThru -ErrorAction Stop
-                } else {
-                    $proc = Start-Process $exe -Verb RunAs -PassThru -ErrorAction Stop
-                }
-            }
-            if ($proc) { exit }
-        } catch {
-            Write-Log "[WARN] Elevation failed: $($_.Exception.Message), continuing with limited privileges"
-            Start-Sleep -Seconds 2
-        }
-    }
-}
-Request-Elevation
+# The EXE requests elevation once, after the operator clicks Start.
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $isAdmin) { Write-Log "[WARN] Not running as admin, some data will be incomplete" }
+if (-not $isAdmin) { throw "请通过原版界面确认管理员权限。" }
 
 # ---------- Progress bar ----------
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing -ErrorAction SilentlyContinue
@@ -108,7 +72,7 @@ function Show-Progress {
     param([string]$T, [int]$P, [string]$S)
     if ($null -eq $global:pf) {
         $global:pf = New-Object System.Windows.Forms.Form
-        $global:pf.Text = "应急取证采集 v5.4.0"
+        $global:pf.Text = "应急取证采集 v5.4.0.5"
         $global:pf.Size = New-Object System.Drawing.Size(520, 150)
         $global:pf.StartPosition = "CenterScreen"
         $global:pf.FormBorderStyle = "FixedDialog"
@@ -137,40 +101,584 @@ function Close-Progress {
 }
 
 # ---------- Helper functions ----------
-function IR-Run {
-    param([string]$D, [string]$C, [string]$O)
-    try {
-        $r = & cmd /c $C 2>&1
-        if ($r) { $r | Out-File $O -Encoding UTF8 } else { '(empty)' | Out-File $O -Encoding UTF8 }
-        Write-Log "[OK] $D"
-    } catch {
-        "(Error: $($_.Exception.Message))" | Out-File $O -Encoding UTF8
-        Write-Log "[FAIL] $D - $($_.Exception.Message)"
-    }
-}
-function IR-Run-Timed {
-    param([string]$D, [string]$C, [string]$O, [int]$TimeoutSec = 20)
-    try {
-        $job = Start-Job -ScriptBlock { param($cmd) & cmd /c $cmd 2>&1 } -ArgumentList $C -ErrorAction Stop
-        if (Wait-Job $job -Timeout $TimeoutSec) {
-            $r = Receive-Job $job
-            Remove-Job $job
-            if ($r) { $r | Out-File $O -Encoding UTF8 } else { '(empty)' | Out-File $O -Encoding UTF8 }
-            Write-Log "[OK] $D"
-        } else {
-            Stop-Job $job -ErrorAction SilentlyContinue
-            Remove-Job $job -Force -ErrorAction SilentlyContinue
-            "(Timeout after ${TimeoutSec}s)" | Out-File $O -Encoding UTF8
-            Write-Log "[TIMEOUT] $D - killed after ${TimeoutSec}s"
+if (!('IRLocalRunner' -as [type])) { Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.IO;
+using System.Text;
+using System.Diagnostics;
+using System.Threading;
+using System.Globalization;
+
+public static class IRLocalRunner {
+    public static int Run(string file,string args,string outFile,string errFile,int milliseconds) {
+        using(Process job=new Process()) {
+            ProcessStartInfo info=new ProcessStartInfo(file,args);
+            info.UseShellExecute=false;
+            info.CreateNoWindow=true;
+            info.WorkingDirectory=Environment.SystemDirectory;
+            info.RedirectStandardOutput=true;
+            info.RedirectStandardError=true;
+            job.StartInfo=info;
+            if(!job.Start()) throw new IOException("Cannot start utility");
+            Exception streamError=null;
+            Thread stdout=new Thread(delegate(){
+                try{ Pump(job.StandardOutput.BaseStream,outFile); }catch(Exception ex){streamError=ex;}
+            });
+            Thread stderr=new Thread(delegate(){
+                try{ Pump(job.StandardError.BaseStream,errFile); }catch(Exception ex){streamError=ex;}
+            });
+            stdout.IsBackground=true; stderr.IsBackground=true;
+            stdout.Start(); stderr.Start();
+            bool ended=job.WaitForExit(milliseconds);
+            if(!ended) {try{job.Kill();job.WaitForExit(1200);}catch(InvalidOperationException){} }
+            if(!stdout.Join(2000)||!stderr.Join(2000)) throw new IOException("Output still open");
+            if(streamError!=null) throw streamError;
+            return ended? job.ExitCode : -1000124;
         }
-    } catch {
-        try { "(Error: $($_.Exception.Message))" | Out-File $O -Encoding UTF8 } catch {}
-        Write-Log "[FAIL] $D - $($_.Exception.Message)"
+    }
+    static void Pump(Stream source,string file) {
+        using(FileStream target=new FileStream(file,FileMode.CreateNew,FileAccess.Write,FileShare.None)){
+            byte[] bytes=new byte[16384];
+            int n;
+            while((n=source.Read(bytes,0,bytes.Length))>0) {
+                if(target.Length+n>64*1024*1024) throw new IOException("output exceeds 64 MiB");
+                target.Write(bytes,0,n);
+            }
+        }
     }
 }
+
+// Existing NTFS journal only. Never create or change a journal. Do not resolve file IDs to paths.
+public static class IRTraceJournal {
+    [System.Runtime.InteropServices.DllImport("kernel32.dll",CharSet=System.Runtime.InteropServices.CharSet.Unicode,SetLastError=true)]
+    static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFile(string name,uint access,uint share,IntPtr sec,uint mode,uint flags,IntPtr template);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle h,[System.Runtime.InteropServices.Out] byte[] data);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool DeviceIoControl(Microsoft.Win32.SafeHandles.SafeFileHandle h,uint op,byte[] input,int size,[System.Runtime.InteropServices.Out]byte[] output,int max,out int actual,IntPtr overlap);
+    static string Quote(string value){
+        if(value.Length>0 && "=+@-".IndexOf(value[0])>=0)value="'"+value;
+        return "\""+value.Replace("\"","\"").Replace("\n"," ").Replace("\r"," ")+"\"";
+    }
+    public static int Filter(byte[] buf,int count,System.Collections.Generic.Dictionary<ulong,string> allowed,TextWriter sink,ref int skipped){
+        if(count<8||count>buf.Length)throw new InvalidDataException("USN header");
+        int rows=0;
+        for(int i=8;i<count;){
+            if(count-i<8) throw new InvalidDataException("short record");
+            int length=BitConverter.ToInt32(buf,i);
+            if(length<8 || length>count-i) throw new InvalidDataException("invalid USN size");
+            if(BitConverter.ToUInt16(buf,i+4)!=2 || length<60){skipped++;i+=length;continue;}
+            string scope;
+            if(allowed.TryGetValue(BitConverter.ToUInt64(buf,i+16),out scope)){
+                int size=BitConverter.ToUInt16(buf,i+56),offset=BitConverter.ToUInt16(buf,i+58);
+                if(offset<60||offset+size>length||size%2!=0)throw new InvalidDataException("USN name");
+                uint reason=BitConverter.ToUInt32(buf,i+40);
+                string name=Encoding.Unicode.GetString(buf,i+offset,size);
+                if((reason & 0x3300)!=0 && System.Text.RegularExpressions.Regex.IsMatch(name,@"(?i)\.(exe|dll|sys|ps1|cmd|bat|vbs|js|msi|scr|hta|lnk)$")){
+                    string action="";
+                    if((reason&0x100)!=0)action+="create ";
+                    if((reason&0x200)!=0)action+="delete ";
+                    if((reason&0x1000)!=0)action+="rename_old ";
+                    if((reason&0x2000)!=0)action+="rename_new ";
+                    sink.WriteLine(DateTime.FromFileTimeUtc(BitConverter.ToInt64(buf,i+32)).ToString("o")+","+Quote(scope)+","+Quote(name)+",FRN-"+BitConverter.ToUInt64(buf,i+8).ToString("X16")+","+BitConverter.ToInt64(buf,i+24)+","+action.Trim());
+                    rows++;
+                }
+            }
+            i+=length;
+        }
+        return rows;
+    }
+    public static string Read(string drive,string[] paths,string dest){
+        if(!System.Text.RegularExpressions.Regex.IsMatch(drive,@"^[A-Za-z]:$"))return "unsupported|0|drive";
+        System.Collections.Generic.Dictionary<ulong,string> map=new System.Collections.Generic.Dictionary<ulong,string>();
+        foreach(string path in paths){
+            if(!path.StartsWith(drive+"\\",StringComparison.OrdinalIgnoreCase))continue;
+            using(Microsoft.Win32.SafeHandles.SafeFileHandle dir=CreateFile(path,0,7,IntPtr.Zero,3,0x02000000,IntPtr.Zero)){
+                byte[] info=new byte[52];
+                if(!dir.IsInvalid&&GetFileInformationByHandle(dir,info)&&(BitConverter.ToUInt32(info,0)&0x400)==0){
+                    ulong id=((ulong)BitConverter.ToUInt32(info,44)<<32)|BitConverter.ToUInt32(info,48);
+                    map[id]=path;
+                }
+            }
+        }
+        if(map.Count==0)return "skipped|0|no eligible directories on system volume";
+        using(Microsoft.Win32.SafeHandles.SafeFileHandle vol=CreateFile(@"\\.\"+drive,0x80000000,7,IntPtr.Zero,3,0,IntPtr.Zero)){
+            if(vol.IsInvalid)return "denied|0|system volume read not permitted";
+            byte[] data=new byte[128];
+            int n;
+            if(!DeviceIoControl(vol,0x900f4,null,0,data,data.Length,out n,IntPtr.Zero)||n<56)
+                return "unavailable|0|query code "+System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+            long first=BitConverter.ToInt64(data,8),end=BitConverter.ToInt64(data,16);
+            long start=Math.Max(first,(end-8*1024*1024)&~4095L),cursor=start;
+            byte[] opt=new byte[40],buf=new byte[65536];
+            Buffer.BlockCopy(data,0,opt,32,8);
+            Buffer.BlockCopy(BitConverter.GetBytes((uint)0x3300),0,opt,8,4);
+            int rows=0,skipped=0;
+            string state="ok";
+            Stopwatch timer=Stopwatch.StartNew();
+            using(StreamWriter output=new StreamWriter(dest,false,Encoding.UTF8)){
+                output.WriteLine("TimeUtc,TraceRoot,FileName,FileReference,USN,Reason");
+                while(cursor<end){
+                    if(timer.ElapsedMilliseconds>6000||rows>=4000){state="truncated";break;}
+                    Buffer.BlockCopy(BitConverter.GetBytes(cursor),0,opt,0,8);
+                    if(!DeviceIoControl(vol,0x900bb,opt,opt.Length,buf,buf.Length,out n,IntPtr.Zero)||n<8){
+                        state="partial";skipped++;break;
+                    }
+                    long next=BitConverter.ToInt64(buf,0);
+                    rows+=Filter(buf,n,map,output,ref skipped);
+                    if(next<=cursor){state="partial";break;}
+                    cursor=next;
+                }
+            }
+            if(skipped!=0)state="partial";
+            if(state=="ok" && rows==0)state="empty";
+            return state+"|"+rows+"|direct trace parents="+map.Count+" USN="+start+".."+cursor+" journal="+first+".."+end+" skipped="+skipped;
+        }
+    }
+}
+
+'@
+}
+# Local Windows incident-response helpers. Compatible with Windows PowerShell 2.
+$script:irStatus = New-Object Collections.ArrayList
+function IR-Note($item,$state,$count,$detail,$elapsed=0) {
+    $row=New-Object PSObject -Property @{Source=$item;Status=$state;Records=$count;Detail=$detail;ElapsedMs=$elapsed;ObservedUtc=[DateTime]::UtcNow.ToString("o")}
+    [void]$script:irStatus.Add($row)
+    Write-Log "[$state] $item $count $detail"
+}
+function IR-WriteStatus($root) {
+    $script:irStatus | Select-Object Source,Status,Records,Detail,ElapsedMs,ObservedUtc | Export-Csv -Path (Join-Path $root 'source_status.csv') -NoTypeInformation -Encoding UTF8 -ErrorAction Stop
+}
+function IR-HasGaps {
+    return (@($script:irStatus | Where-Object { $_.Status -match '^(partial|failed|timeout|denied|truncated|locked|unavailable)$' }).Count -gt 0)
+}
+function Get-IRWmi {
+    [CmdletBinding()]
+    param([Parameter(Position=0)][string]$Class,[string]$Filter,[string]$Namespace='root\cimv2')
+    if ($Class -notmatch '^[A-Za-z_][A-Za-z_0-9]*$' -or $Namespace -notmatch '^root\\(cimv2|subscription)$') {throw 'invalid local class'}
+    $query="SELECT * FROM $Class"
+    if ($Filter) { $query+=" WHERE $Filter" }
+    $search=New-Object System.Management.ManagementObjectSearcher
+    try {
+        $search.Scope.Path.Path="\\.\$Namespace"
+        $search.Scope.Options.Timeout=[TimeSpan]::FromSeconds(12)
+        $search.Options.Timeout=[TimeSpan]::FromSeconds(12)
+        $search.Options.ReturnImmediately=$true
+        $search.Query.QueryString=$query
+        $wait=[Diagnostics.Stopwatch]::StartNew()
+        foreach ($entry in $search.Get()) {
+            if ($wait.Elapsed.TotalSeconds -gt 25) {IR-Note "WMI/$Class" 'truncated' 0 'enumeration time budget'; break}
+            $entry
+        }
+    } catch {IR-Note "WMI/$Class" 'unavailable' 0 $_.Exception.Message;throw}
+    finally {$search.Dispose()}
+}
+
+function IR-Exec($label,$command,$path,[int]$limit=25,[switch]$Silent) {
+    $watch=[Diagnostics.Stopwatch]::StartNew()
+    $status='failed'; $rc=''; $proc=$null; $n=0
+    $tmp=$path+'.stdout.tmp'; $errFile=$path+'.stderr.tmp'
+    try {
+        $tokens=$command.Trim() -split '\s+',2
+        $bin=[Environment]::ExpandEnvironmentVariables($tokens[0])
+        if (![IO.Path]::IsPathRooted($bin)) { $bin=Join-Path ([Environment]::SystemDirectory) $bin }
+        if (![IO.File]::Exists($bin)) { $status='unsupported';$rc='tool not found';return }
+        $arguments=''
+        if ($tokens.Count -gt 1) {$arguments=$tokens[1]}
+        $rc=[IRLocalRunner]::Run($bin,$arguments,$tmp,$errFile,($limit*1000))
+        if ($rc -eq 0) {$status='ok'}
+        elseif ($rc -eq -1000124) {$status='timeout'}
+        elseif ($rc -eq 5) {$status='denied'}
+        if ([IO.File]::Exists($tmp)) {
+            $enc=[Text.Encoding]::GetEncoding([Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage)
+            $lines=[IO.File]::ReadAllLines($tmp,$enc)
+            $n=$lines.Length
+            if (!$Silent) { [IO.File]::WriteAllLines($path,$lines,[Text.Encoding]::UTF8) }
+            if (!$Silent -and !$n -and $status -eq 'ok') { $status='empty' }
+        }
+    } catch { $rc=$_.Exception.Message }
+    finally {
+        if ($proc) {$proc.Dispose()}
+        foreach ($temp in @($tmp,$errFile)) {try {[IO.File]::Delete($temp)}catch{}}
+        if (!$Silent -and $status -notmatch '^(ok|empty)$') {
+            $message="(Error: $label $status $rc)"
+            if ($status -eq 'unsupported') {$message="[SKIP] $label unavailable"}
+            if ($n -gt 0) { $message | Out-File ($path+'.FAILED.txt') -Encoding UTF8 }
+            else {$message | Out-File $path -Encoding UTF8}
+        }
+        IR-Note $label $status $n ("exit/detail "+$rc) $watch.ElapsedMilliseconds
+    }
+}
+function IR-RunKeys($folder) {
+    foreach($leaf in @('Run','RunOnce')) {
+        $merged=@()
+        foreach ($hive in @('HKLM','HKCU')) {
+            $key="$hive\Software\Microsoft\Windows\CurrentVersion\$leaf"
+            $file=Join-Path $folder ($leaf+'_'+$hive+'.txt')
+            IR-Exec ($leaf+'_'+$hive) ('reg.exe query "'+$key+'" /s') $file
+            $merged += "===== $key ====="
+            if ([IO.File]::Exists($file)) { $merged += Get-Content -LiteralPath $file -Encoding UTF8 }
+        }
+        $merged | Out-File (Join-Path $folder ($leaf+'.txt')) -Encoding UTF8
+    }
+}
+function IR-CheckAccounts($folder) {
+    $messages=New-Object Collections.ArrayList
+    $state='ok'
+    try {
+        $accounts=@(Import-Csv (Join-Path $folder 'wmi_users.csv') -ErrorAction Stop | Where-Object {$_.SID})
+        $localFile=Join-Path $folder 'local_users.csv'
+        $local=@()
+        if ([IO.File]::Exists($localFile)) {$local=@(Import-Csv $localFile | Where-Object {$_.SID})}
+        $userText=[IO.File]::ReadAllLines((Join-Path $folder 'users.txt'),[Text.Encoding]::UTF8)
+        $started=$false; $seen=@{}
+        foreach ($ln in $userText) {
+            if ($ln -match '^\s*-{4,}\s*$') { $started=$true; continue }
+            if (!$started -or $ln -match '^\s*$|命令成功完成|command completed|completed successfully') {continue}
+            foreach ($u in ($ln.Trim() -split '\s{2,}')) { if ($u) {$seen[$u]=$true} }
+        }
+        if ($accounts.Count -eq 0 -or !$started -or $seen.Count -eq 0) {throw 'Insufficient local account sources'}
+        $bySid=@{}; $byName=@{}
+        foreach ($u in $accounts) { $bySid[$u.SID]=$u.Name; $byName[$u.Name]=$true
+            if (!$seen.ContainsKey($u.Name)) {[void]$messages.Add("[REVIEW] WMI only / net formatting: $($u.Name)")}
+        }
+        foreach ($name in $seen.Keys) { if (!$byName.ContainsKey($name)) {[void]$messages.Add("[REVIEW] net only / formatting: $name")} }
+        if ($local.Count) {
+            $localIds=@{}
+            foreach ($u in $local) { $localIds[$u.SID]=$u.Name; if ($bySid[$u.SID] -ne $u.Name) {[void]$messages.Add("[REVIEW] SID mismatch: $($u.SID)")} }
+            foreach ($sid in $bySid.Keys) {if (!$localIds.ContainsKey($sid)){[void]$messages.Add("[REVIEW] WMI SID only: $sid")}}
+        }
+        $profiles=Join-Path $folder 'profilelist_users.csv'
+        if ([IO.File]::Exists($profiles)) { foreach($u in (Import-Csv $profiles)) {
+            if ($u.SID -and !$bySid.ContainsKey($u.SID)) {[void]$messages.Add("[INFO] Unmapped profile SID, possibly domain or removed: $($u.SID)")}
+        }}
+        if (!$messages.Count) {[void]$messages.Add("[OK] Local names agree. WMI $($accounts.Count), independent local SIDs $($local.Count)")}
+    } catch {$state='partial';[void]$messages.Add('[UNKNOWN] insufficient sources, see source_status.csv')}
+    $messages | Out-File (Join-Path $folder 'hidden_account_crosscheck.txt') -Encoding UTF8
+    IR-Note 'account_crosscheck' $state $messages.Count 'differences require review'
+}
+function IR-VssLogs($dest) {
+    [void][IO.Directory]::CreateDirectory($dest)
+    $notes=New-Object Collections.ArrayList
+    $num=0; $state='empty'; $watch=[Diagnostics.Stopwatch]::StartNew()
+    try {
+        $copies=@(Get-IRWmi Win32_ShadowCopy -ErrorAction Stop)
+        $vol=Get-IRWmi Win32_Volume -Filter ("DriveLetter='"+$env:SystemDrive+"'") -ErrorAction Stop
+        if (!$vol.DeviceID) {throw 'system volume not resolved'}
+        foreach ($copy in $copies) {
+            if ($copy.VolumeName -ne $vol.DeviceID) {continue}
+            $dev=[string]$copy.DeviceObject
+            if ($dev -notmatch '^\\\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy([0-9]+)$') { $state='partial';continue }
+            $sub=[IO.Path]::Combine($dest,('VSS'+$Matches[1]))
+            $src=$dev+$env:SystemRoot.Substring(2)+'\System32\winevt\Logs'
+            try {
+                foreach ($file in [IO.Directory]::GetFiles($src,'*.evtx')) {
+                    if ($watch.Elapsed.TotalSeconds -gt 60 -or $num -ge 100) {$state='truncated';break}
+                    $fi=New-Object IO.FileInfo($file)
+                    if ($fi.Length -le 0 -or $fi.Length -gt 128MB -or ($fi.Attributes -band [IO.FileAttributes]::ReparsePoint)) {$state='partial';continue}
+                    [void][IO.Directory]::CreateDirectory($sub)
+                    $to=[IO.Path]::Combine($sub,$fi.Name)
+                    [IO.File]::Copy($file,$to,$false)
+                    $test=New-Object IO.FileInfo($to)
+                    if ($test.Length -ne $fi.Length) {throw 'length mismatch'}
+                    $num++
+                    [void]$notes.Add("copied $($copy.ID) $($fi.Name) $($fi.Length)")
+                }
+            } catch {$state='partial';[void]$notes.Add("unreadable $($copy.ID): $($_.Exception.Message)")}
+        }
+        if ($num -and $state -eq 'empty') {$state='ok'}
+    } catch {$state='unavailable';[void]$notes.Add($_.Exception.Message)}
+    [void]$notes.Add("state=$state copied=$num (existing snapshots only, content not yet validated)")
+    $notes | Out-File (Join-Path $dest 'recovery_notes.txt') -Encoding UTF8
+    IR-Note 'existing_snapshot_logs' $state $num 'see recovery_notes.txt' $watch.ElapsedMilliseconds
+}
+function IR-LoadXml($file) {
+    $doc=New-Object Xml.XmlDocument
+    $doc.XmlResolver=$null
+    $settings=New-Object Xml.XmlReaderSettings
+    $settings.ProhibitDtd=$true
+    $settings.XmlResolver=$null
+    $reader=[Xml.XmlReader]::Create($file,$settings)
+    try {$doc.Load($reader)} finally {$reader.Close()}
+    return $doc
+}
+function IR-Sites($config,$folder) {
+    $num=0; $state='empty';$watch=[Diagnostics.Stopwatch]::StartNew()
+    if (![IO.File]::Exists($config)) {IR-Note 'IIS' 'unsupported' 0 'no applicationHost.config';return}
+    try {
+        $doc=IR-LoadXml $config
+        $sites=$doc.SelectSingleNode('/configuration/system.applicationHost/sites')
+        foreach ($site in $sites.SelectNodes('site')) {
+            $id=$site.GetAttribute('id')
+            if ($id -notmatch '^\d+$') {continue}
+            $logDir='%SystemDrive%\inetpub\logs\LogFiles'
+            foreach ($node in @($sites.SelectSingleNode('siteDefaults/logFile'),$site.SelectSingleNode('logFile'))) {
+                if ($node -and $node.GetAttribute('directory')) {$logDir=$node.GetAttribute('directory')}
+            }
+            $src=[Environment]::ExpandEnvironmentVariables($logDir)+'\W3SVC'+$id
+            if (!(Test-IRLocalDirectory $src) -or $src -match '\\(Users|Documents and Settings|Desktop|Downloads|Documents|桌面|文档|下载)\\') {IR-Note "IIS-$id" 'unavailable' 0 'missing or excluded local log path';$state='partial';continue}
+            $sub=[IO.Path]::Combine($folder,"W3SVC$id")
+            [void][IO.Directory]::CreateDirectory($sub)
+            $n=0
+            $list=@(Get-ChildItem -LiteralPath $src -Filter '*.log' -ErrorAction Stop | Where-Object {!$_.PSIsContainer -and !($_.Attributes -band [IO.FileAttributes]::ReparsePoint)} | Sort-Object LastWriteTimeUtc -Descending)
+            foreach ($file in $list) {
+                if ($n -ge 30 -or $watch.Elapsed.TotalSeconds -gt 60) {$state='truncated';break}
+                if ($file.Length -gt 128MB) {$state='truncated';continue}
+                [IO.File]::Copy($file.FullName,[IO.Path]::Combine($sub,$file.Name),$false)
+                $num++; $n++
+            }
+            IR-Note "IIS-$id" $(if($n -lt $list.Count){'truncated'}elseif($n){'ok'}else{'empty'}) $n ("available "+$list.Count)
+        }
+        if ($state -eq 'empty' -and $num) {$state='ok'}
+    } catch {$state='partial';Write-Log ("[WARN] IIS "+$_.Exception.Message)}
+    IR-Note 'IIS' $state $num 'site-separated local logs' $watch.ElapsedMilliseconds
+}
+
+function IR-SafeField($value) {
+    $s=([string]$value -replace '[\r\n\t]',' ')
+    if ($s.Length -gt 512) {$s=$s.Substring(0,512)}
+    if ($s -match '^\s*[=+@-]') {return ("'"+$s)}
+    return $s
+}
+function IR-Number($value) {
+    if ($value -match '^0x[0-9a-f]+$') {try {return [Convert]::ToUInt64($value.Substring(2),16)}catch{}}
+    return $value
+}
+function IR-History($root) {
+    $sub=Join-Path $root 'history'
+    [void][IO.Directory]::CreateDirectory($sub)
+    $rows=New-Object Collections.ArrayList
+    $channels=@(
+        'Security|4688,4689,4697,4698,4699,4700,4701,4702,4660,4657,1102,5156,5157,4625,4648,4720,4732',
+        'System|104,7036,7040,7045',
+        'Microsoft-Windows-PowerShell_Operational|4103,4104',
+        'Microsoft-Windows-Sysmon_Operational|1,3,5,11,12,13,14,19,20,21,22,23,26',
+        'Microsoft-Windows-TaskScheduler_Operational|100,102,106,140,141,200,201',
+        'Microsoft-Windows-WMI-Activity_Operational|5857,5858,5859,5860,5861',
+        'Microsoft-Windows-TerminalServices-LocalSessionManager_Operational|21,22,23,24,25',
+        'Microsoft-Windows-TerminalServices-RemoteConnectionManager_Operational|1149')
+    if (!(Get-Command Get-WinEvent -ErrorAction SilentlyContinue)) { IR-Note 'history' 'unsupported' 0 'no EVTX reader, see classic EVT exports';return }
+    foreach ($spec in $channels) {
+        $timer=[Diagnostics.Stopwatch]::StartNew()
+        $key,$ids=$spec.Split('|')
+        $candidates=@($key)
+        if ($key -like '*Sysmon*') {$candidates+='Sysmon_Operational'}
+        $src=$null
+        foreach ($folder in @($root,(Join-Path $root 'extended'))) {
+            foreach ($prefix in $candidates) {
+                foreach ($suffix in @('.evtx','_last7d.evtx')) {
+                    $f=Join-Path $folder ($prefix+$suffix)
+                    if (!$src -and [IO.File]::Exists($f)) {$src=$f}
+                }
+            }
+        }
+        if (!$src) {IR-Note "history/$key" 'skipped' 0 'source not exported';continue}
+        $state='ok';$n=0;$info='';$first='';$last=''
+        try {
+            $expr=(($ids.Split(',') | ForEach-Object {"EventID=$_"}) -join ' or ')
+            $query=New-Object System.Diagnostics.Eventing.Reader.EventLogQuery($src,([System.Diagnostics.Eventing.Reader.PathType]::FilePath),("*[System["+$expr+"]]"))
+            $query.ReverseDirection=$true
+            $reader=New-Object System.Diagnostics.Eventing.Reader.EventLogReader($query)
+            try {
+                while ($true) {
+                    $ev=$reader.ReadEvent()
+                    if (!$ev) {break}
+                    try {
+                        if ($n -ge 1500 -or $timer.Elapsed.TotalSeconds -gt 12) {$state='truncated';break}
+                        $m=@{}
+                        $doc=[xml]$ev.ToXml()
+                        foreach ($node in $doc.SelectNodes("//*[local-name()='EventData']/*[local-name()='Data']")) {
+                            $field=$node.GetAttribute('Name')
+                            if ($field -and $field -notmatch 'CommandLine|ScriptBlockText|Payload|Password') {$m[$field]=$node.InnerText}
+                        }
+                        foreach ($node in $doc.SelectNodes("//*[local-name()='UserData']/*/*")) {
+                            if ($node.LocalName -match '^(Address|User|ClientProcessId|OperationId|SessionID)$') {$m[$node.LocalName]=$node.InnerText}
+                        }
+                        $at=$ev.TimeCreated.ToUniversalTime().ToString('o')
+                        if (!$last) {$last=$at}; $first=$at
+                        $image=$m.Image; $id=$m.ProcessId;$pp=$m.ParentProcessId
+                        if ($ev.Id -eq 4688) {$image=$m.NewProcessName;$id=$m.NewProcessId;$pp=$m.ProcessId}
+                        if (!$image) {$image=$m.ProcessName};if (!$image) {$image=$m.Application}
+                        if (!$id) {$id=$m.ClientProcessId}
+                        if (!$id -and $key -like '*PowerShell*') {$id=$ev.ProcessId}
+                        $obj=''
+                        foreach ($k in 'TaskName','ServiceName','ScriptBlockId','QueryName','OperationId','param1','TargetObject','DestinationHostname') {
+                            if ($m[$k]) {$obj=$m[$k];break}
+                        }
+                        if ($m.TargetFilename -and $m.TargetFilename -match '\.(exe|dll|sys|ps1|js|vbs|bat|cmd|msi|scr|hta)$') {$obj=$m.TargetFilename}
+                        $ip=$m.DestinationIp; if (!$ip) {$ip=$m.DestAddress}; if (!$ip) {$ip=$m.IpAddress}; if (!$ip) {$ip=$m.Address}
+                        $port=$m.DestinationPort;if (!$port) {$port=$m.DestPort}
+                        $actor=$m.SubjectLogonId; if (!$actor) {$actor=$m.TargetLogonId}
+                        $kind='other'
+                        if ($key -eq 'Security' -and $ev.Id -eq 4688 -or $key -like '*Sysmon*' -and $ev.Id -eq 1) {$kind='start'}
+                        if ($key -eq 'Security' -and $ev.Id -eq 4689 -or $key -like '*Sysmon*' -and $ev.Id -eq 5) {$kind='exit'}
+                        $r=New-Object PSObject -Property @{
+                            TimeUtc=$at;Channel=$ev.LogName;Provider=$ev.ProviderName;Computer=$ev.MachineName;EventId=$ev.Id;RecordId=$ev.RecordId;SourceFile=[IO.Path]::GetFileName($src)
+                            ProcessId=(IR-Number $id);ParentProcessId=(IR-Number $pp);Image=(IR-SafeField $image);ProcessGuid=$m.ProcessGuid;ParentProcessGuid=$m.ParentProcessGuid;LogonId=$actor
+                            Artifact=(IR-SafeField $obj);RemoteIP=(IR-SafeField $ip);RemotePort=(IR-SafeField $port);Kind=$kind;Link='';StartRecord='';ActivityId=$ev.ActivityId
+                        }
+                        [void]$rows.Add($r);$n++
+                    } catch {$state='partial';$info=$_.Exception.Message} finally {$ev.Dispose()}
+                }
+            } finally {$reader.Dispose()}
+            if ($n -eq 0 -and $state -eq 'ok') {$state='empty'}
+            if ($src -like '*_last7d.evtx' -and $state -eq 'ok') {$state='truncated'}
+        } catch {$state='failed';$info=$_.Exception.Message}
+        IR-Note "history/$key" $state $n "$first .. $last | selected IDs $ids | $info" $timer.ElapsedMilliseconds
+    }
+    if ($rows.Count) {
+        $sorted=@($rows | Sort-Object TimeUtc,RecordId)
+        $open=@{}; $guids=@{}
+        foreach ($row in $sorted) {
+            $k=[string]$row.Computer+'|'+$row.ProcessId
+            $token=$row.Channel+'#'+$row.RecordId
+            if ($row.Kind -eq 'start') {
+                if ($row.ProcessGuid) {$guids[$row.ProcessGuid]=$token}
+                if ($row.ProcessId) {$open[$k]=$row}
+            } elseif ($row.ProcessGuid -and $guids.ContainsKey($row.ProcessGuid)) {
+                $row.Link='ProcessGuid'; $row.StartRecord=$guids[$row.ProcessGuid]
+            } elseif ($row.ProcessId -and $open.ContainsKey($k)) {
+                $prev=$open[$k]
+                if ($row.Image -and $row.Image -eq $prev.Image) {
+                    $row.Link='candidate:PID+image';$row.StartRecord=$prev.Channel+'#'+$prev.RecordId
+                }
+            }
+            if ($row.Kind -eq 'exit') {[void]$open.Remove($k)}
+        }
+        $sorted | Select-Object TimeUtc,Computer,Channel,Provider,EventId,RecordId,SourceFile,Kind,ProcessId,ParentProcessId,Image,ProcessGuid,ParentProcessGuid,LogonId,ActivityId,Artifact,RemoteIP,RemotePort,StartRecord,Link | Export-Csv (Join-Path $sub 'timeline.csv') -Encoding UTF8 -NoTypeInformation -ErrorAction Stop
+        $sorted | Group-Object Channel,EventId | Select-Object Name,Count | Export-Csv (Join-Path $sub 'event_counts.csv') -Encoding UTF8 -NoTypeInformation
+        $anchors=@($sorted | Where-Object {$_.Kind -eq 'start'})
+        $buckets=@{}
+        foreach($record in $sorted) {
+            if (!$record.ProcessId) {continue}
+            $bucket=$record.TimeUtc.Substring(0,19)+'|'+$record.ProcessId+'|'+$record.Channel
+            if (!$buckets.ContainsKey($bucket)) {
+                $buckets[$bucket]=New-Object PSObject -Property @{SecondUtc=$record.TimeUtc.Substring(0,19)+'Z';ProcessId=$record.ProcessId;Channel=$record.Channel;FirstRecord=$record.RecordId;LastRecord=$record.RecordId;Events=0}
+            }
+            $buckets[$bucket].Events++
+            $buckets[$bucket].LastRecord=$record.RecordId
+        }
+        $bursts=@($buckets.Values | Where-Object {$_.Events -ge 10} | Sort-Object SecondUtc)
+        if ($bursts.Count) {$bursts | Select-Object SecondUtc,ProcessId,Channel,Events,FirstRecord,LastRecord | Export-Csv (Join-Path $sub 'event_bursts.csv') -NoTypeInformation -Encoding UTF8}
+        IR-Note 'history/event_bursts' 'ok' $bursts.Count '10+ event records per PID/channel/second, not an AI attribution'
+        IR-Note 'history/process_creation'  $(if($anchors.Count){'ok'}else{'empty'}) $anchors.Count 'no history can be inferred for unlogged events'
+    }
+}
+function IR-Changes($paths,$folder) {
+    try {
+        $allowed=@($paths | Where-Object { $_ -and (Test-IRLocalDirectory $_) -and $_ -notmatch '\\(Documents|Desktop|Downloads|文档|下载|桌面)(\\|$)' })
+        if (!$allowed.Count) {IR-Note 'USN' 'skipped' 0 'no trace roots';return}
+        $dest=Join-Path $folder 'ntfs_trace_changes.csv'
+        $result=[IRTraceJournal]::Read($env:SystemDrive,[string[]]$allowed,$dest)
+        $values=$result.Split('|')
+        IR-Note 'USN' $values[0] $values[1] $values[2]
+    }catch {IR-Note 'USN' 'partial' 0 $_.Exception.Message}
+}
+function IR-NetDelta($before,$after,$dest) {
+    $seen=@{}
+    $parsed=New-Object Collections.ArrayList
+    foreach ($phase in 0,1) {
+        $file=$before;if ($phase) {$file=$after}
+        $read=0
+        foreach ($line in (Get-Content -LiteralPath $file -Encoding UTF8 -ErrorAction Stop)) {
+            if ($line -notmatch '^\s*TCP\s+(\S+)\s+(\S+)\s+(\S+)\s+(\d+)') {continue}
+            $a=$Matches[1];$b=$Matches[2];$st=$Matches[3];$owner=$Matches[4];$read++
+            $key=$a+'|'+$b+'|'+$owner
+            if (!$phase) {$seen[$key]=$st;continue}
+            if ($seen[$key] -eq $st) {continue}
+            $kind='new endpoint'; if ($seen.ContainsKey($key)) {$kind='state change'}
+            $scope='other'; if ($b -match '^(127\.|\[::1\])') {$scope='loopback'}
+            elseif ($b -match '^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|169\.254\.|\[[fF][cCdD]|\[fe80:)') {$scope='local network'}
+            [void]$parsed.Add((New-Object PSObject -Property @{Local=$a;Remote=$b;ProcessId=$owner;Before=$seen[$key];After=$st;Kind=$kind;Scope=$scope}))
+        }
+        if (!$read) {IR-Note 'net_delta' 'partial' 0 'missing TCP snapshot';return}
+    }
+    $parsed | Select-Object Local,Remote,ProcessId,Before,After,Kind,Scope | Export-Csv (Join-Path $dest 'netstat_delta.csv') -Encoding UTF8 -NoTypeInformation
+    $count=@($parsed|Where-Object {$_.Scope -ne 'loopback' -and $_.After -eq 'ESTABLISHED' -and $_.Kind -eq 'new endpoint'}).Count
+    IR-Note 'net_delta' 'ok' $parsed.Count "new non-loopback TCP established rows $count (not an attack verdict)"
+}
+
+
+function IR-CopyArtifact($source,$dest,$label) {
+    $state='unavailable'; $why='';$amount=0
+    $temp=$dest+'.copying'
+    try {
+        $item=Get-Item -LiteralPath $source -Force -ErrorAction Stop
+        if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -le 0) {throw 'invalid source'}
+        try {[IO.File]::Copy($source,$temp,$false)}
+        catch {
+            if ([IO.File]::Exists($temp)) {[IO.File]::Delete($temp)}
+            $cmd='esentutl.exe /y "'+$source+'" /d "'+$temp+'" /o'
+            IR-Exec ($label+'/copy') $cmd ($dest+'.attempt') 45 -Silent
+            if ($script:irStatus[$script:irStatus.Count-1].Status -ne 'ok') { $state='locked';throw 'copy unavailable' }
+        }
+        $saved=Get-Item -LiteralPath $temp -ErrorAction Stop
+        if ($saved.Length -ne $item.Length) {throw 'incomplete file'}
+        [IO.File]::Move($temp,$dest)
+        $state='ok';$amount=1
+    } catch {
+        $why=$_.Exception.Message
+        if ($_.CategoryInfo.Category -eq 'ObjectNotFound') {$state='unsupported'}
+        if ($_.CategoryInfo.Category -eq 'PermissionDenied') {$state='denied'}
+        if ($state -ne 'unsupported') {$why | Out-File ($dest+'.'+$state+'.txt') -Encoding UTF8}
+    } finally { if ([IO.File]::Exists($temp)) {try {[IO.File]::Delete($temp)}catch{}} }
+    IR-Note $label $state $amount $why
+}
+function IR-WmiExtras($folder) {
+    foreach ($klass in @('ActiveScriptEventConsumer','LogFileEventConsumer','NTEventLogEventConsumer','SMTPEventConsumer')) {
+        try {
+            $items=@(Get-IRWmi -Namespace 'root\subscription' -Class $klass -ErrorAction Stop | Select-Object Name,__CLASS,__RELPATH)
+            if ($items.Count) {$items | Export-Csv (Join-Path $folder ("wmi_"+$klass+".csv")) -Encoding UTF8 -NoTypeInformation}
+            IR-Note $klass $(if ($items.Count){'ok'}else{'empty'}) $items.Count 'registration metadata only'
+        }catch {IR-Note $klass 'unavailable' 0 $_.Exception.Message}
+    }
+}
+
+function IR-Run {param($D,$C,$O) IR-Exec $D $C $O}
+function IR-Run-Timed {param($D,$C,$O,[int]$TimeoutSec=20) IR-Exec $D $C $O $TimeoutSec}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 function IR-RegExport {
     param([string]$K, [string]$O)
     try {
+        if ($K -eq "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon") {
+            Get-ItemProperty -LiteralPath "Registry::$K" | Select-Object Shell,Userinit,Taskman,AutoAdminLogon |
+                Format-List | Out-File $O -Encoding UTF8
+            return
+        }
+        if ($K -eq "HKCU\Environment") {
+            (Get-Item -LiteralPath "Registry::$K").Property | Out-File $O -Encoding UTF8
+            return
+        }
         $r = reg.exe query "$K" /s 2>&1
         if ($LASTEXITCODE -ne 0 -or -not $r) { "(Access denied or missing)" | Out-File $O -Encoding UTF8; Write-Log "[REG DENY] $K" }
         else { $r | Out-File $O -Encoding UTF8; Write-Log "[REG] $K" }
@@ -186,7 +694,22 @@ function Export-IREventLog {
     $failFile = Join-Path $DestDir "$sn.FAILED.txt"
     try {
         $size = 0L
-        $li = Get-WinEvent -ListLog $LogName -ErrorAction Stop
+        try { $li = Get-WinEvent -ListLog $LogName -ErrorAction Stop }
+        catch {
+            if (($DestDir -like "*\extended") -and
+                ($_.FullyQualifiedErrorId -like "NoMatchingLogsFound*" -or $_.Exception -is [System.Diagnostics.Eventing.Reader.EventLogNotFoundException])) {
+                "[SKIP] $LogName (not installed)" | Out-File "$DestDir\$sn.SKIPPED.txt" -Encoding UTF8
+                Write-Log "[SKIP] $LogName (not installed)"
+                return
+
+            }
+            throw
+        }
+        if ($li -and $li.IsEnabled -eq $false -and $li.RecordCount -eq 0 -and $DestDir -like "*\extended") {
+            "[SKIP] $LogName (disabled and empty)" | Out-File "$DestDir\$sn.SKIPPED.txt" -Encoding UTF8
+            Write-Log "[SKIP] $LogName (disabled and empty)"
+            return
+        }
         if ($li) { $size = [long]$li.FileSize }
         $q = ""
         $truncated = $false
@@ -195,12 +718,21 @@ function Export-IREventLog {
             $dest = Join-Path $DestDir "${sn}_last7d.evtx"
             $truncated = $true
         }
-        $out = & cmd /c "wevtutil.exe epl `"$LogName`" `"$dest`"$q" 2>&1
-        if (Test-Path $dest -PathType Leaf) {
+        $cmd='wevtutil.exe epl "'+$LogName+'" "'+$dest+'"'
+        if ($truncated) {$cmd+=' /q:"*[System[TimeCreated[timediff(@SystemTime) <= 604800000]]]"'}
+        IR-Exec ("evtx/"+$LogName) $cmd ($dest+'.attempt') 45 -Silent
+        $entry=$script:irStatus[$script:irStatus.Count-1]
+        $out=$entry.Detail
+        if ($entry.Status -eq 'ok' -and [IO.File]::Exists($dest) -and (Get-Item -LiteralPath $dest).Length -gt 0) {
+            if ($truncated) {$entry.Status='truncated';$entry.Detail='last 7 days'}
+            elseif (!$li.RecordCount) {$entry.Status='empty'}
+            $entry.Records=$li.RecordCount
+            $entry.Detail='channel count at export, not necessarily exported records'
+
             if ($truncated) { Write-Log "[TRUNC] $LogName last 7 days" }
             Write-Log "[OK] Event log: $LogName"
         } else {
-            ($out | Out-String).Trim() | Out-File $failFile -Encoding UTF8
+            if ($entry.Status -eq "ok") {$entry.Status="failed"}; ($out | Out-String).Trim() | Out-File $failFile -Encoding UTF8
             Write-Log "[FAIL] Event log: $LogName - export produced no file"
         }
     } catch {
@@ -212,7 +744,9 @@ function Export-IREventLog {
 function Copy-BrowserArtifact {
     param([string]$Source, [string]$Dest, [string]$Label)
     try {
-        Copy-Item $Source $Dest -Force -ErrorAction Stop
+        $item=Get-Item -LiteralPath $Source -Force -ErrorAction SilentlyContinue
+        if (!$item -or $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }
+        Copy-Item -LiteralPath $Source -Destination $Dest -Force -ErrorAction Stop
         Write-Log "[OK] Browser(deep): $Label"
         return "[OK] $Label"
     } catch {
@@ -245,23 +779,25 @@ function Copy-BrowserDbSet {
     return $results
 }
 
-function Copy-LockedEseFile {
-    param([string]$Source, [string]$Dest, [string]$Label)
-    try {
-        Copy-Item $Source $Dest -Force -ErrorAction Stop
-        Write-Log "[OK] $Label copied"
-        return
-    } catch {
-        Write-Log "[WARN] $Label Copy-Item failed: $($_.Exception.Message)"
-    }
-    $r1 = & esentutl.exe /y $Source /vss $Dest 2>&1
-    if (Test-Path -LiteralPath $Dest) { Write-Log "[OK] $Label copied via esentutl /vss"; return }
-    Write-Log "[WARN] $Label esentutl /vss failed: $($r1 | Out-String)"
-    $r2 = & cmd.exe /c "esentutl /y `"$Source`" /d `"$Dest`"" 2>&1
-    if (Test-Path -LiteralPath $Dest) { Write-Log "[OK] $Label copied via esentutl /y /d"; return }
-    "locked copy failed: $($r2 | Out-String)" | Out-File "$Dest.LOCKED.txt" -Encoding UTF8
-    Write-Log "[SKIP] $Label locked"
-}
+function Copy-LockedEseFile {param($Source,$Dest,$Label) IR-CopyArtifact $Source $Dest $Label}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 # ---------- Process name library ----------
 $knownNames = @('DingTalk','WeChat','Weixin','WXWork','Chrome','msedge','firefox','svchost','explorer','lsass','winlogon','csrss','smss','taskmgr','spoolsv','services','rundll32','RuntimeBroker','SearchIndexer','sihost','taskhostw','ctfmon','notepad','winword','excel','powerpnt','outlook','OneDrive','Teams','Code','wps','wpscloudsvr','wpspdf','vmware-tray','vmtoolsd','VGAuthService','vm3dservice','YunMai','WeMeet','Zoom','conhost','dllhost','dwm','WmiPrvSE','MsMpEng','NisSrv','SecurityHealthService','QQ','QQMusic','QQPinyin','TIM','AliWork','opera','foxmail','XMind','PotPlayer','Bandizip','7zFM','WinRAR','Everything','Typora','Obsidian','Docker','python','java','node','git','FileZilla','Xshell','Xftp','Putty','Navicat','nginx','httpd','vpnui')
@@ -304,20 +840,20 @@ function Compare-ProcessName {
 function Test-MicrosoftSigned {
     param([string]$FP)
     if ($FP -notlike "$env:WINDIR\*") { return $false }
-    try { $s = Get-AuthenticodeSignature $FP -ErrorAction SilentlyContinue; return ($s -and $s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match 'Microsoft') } catch { return $false }
+    try { $s = Get-AuthenticodeSignature -LiteralPath $FP -ErrorAction SilentlyContinue; return ($s -and $s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match 'Microsoft') } catch { return $false }
 }
 
 # ---------- Signature cache ----------
 $sigCache = @{}
 function Get-CachedSignature {
     param([string]$FilePath)
-    if (-not $FilePath -or -not (Test-Path $FilePath)) { return $null }
-    $fileInfo = Get-Item $FilePath -ErrorAction SilentlyContinue
+    if (-not $FilePath -or -not (Test-Path -LiteralPath $FilePath)) { return $null }
+    $fileInfo = Get-Item -LiteralPath $FilePath -ErrorAction SilentlyContinue
     if (-not $fileInfo) { return $null }
-    $cacheKey = "$FilePath|$($fileInfo.LastWriteTime.Ticks)"
+    $cacheKey = "$FilePath|$($fileInfo.LastWriteTimeUtc.Ticks)|$($fileInfo.Length)"
     if ($sigCache.ContainsKey($cacheKey)) { return $sigCache[$cacheKey] }
     try {
-        $sig = Get-AuthenticodeSignature -FilePath $FilePath -ErrorAction Stop
+        $sig = Get-AuthenticodeSignature -LiteralPath $FilePath -ErrorAction Stop
         $sigCache[$cacheKey] = $sig
         return $sig
     } catch {
@@ -326,38 +862,63 @@ function Get-CachedSignature {
     }
 }
 
+# Literal, local, non-linked trace directories only. Never use a drive root as a profile.
+function Test-IRLocalDirectory {
+    param([string]$Path)
+    if (!$Path -or $Path -notmatch '^[A-Za-z]:[\\/]') { return $false }
+    try {
+        $full = [IO.Path]::GetFullPath($Path)
+        $root = [IO.Path]::GetPathRoot($full)
+        if ($full.TrimEnd('\') -eq $root.TrimEnd('\')) { return $false }
+        if (([IO.DriveInfo]::new($root)).DriveType -ne [IO.DriveType]::Fixed) {return $false}
+        $current = $root
+        foreach ($part in $full.Substring($root.Length).Split('\')) {
+            if (!$part) {continue}
+            $current = [IO.Path]::Combine($current,$part)
+            $attr = [IO.File]::GetAttributes($current)
+            if (($attr -band [IO.FileAttributes]::ReparsePoint) -or !($attr -band [IO.FileAttributes]::Directory)) {return $false}
+        }
+        return $true
+    } catch {return $false}
+}
+function Get-IRTraceRoots {
+    param($Profiles,[switch]$SystemDirs)
+    $roots = @()
+    foreach ($account in $Profiles) {
+        if (!$account.Path -or $account.Path -notmatch '^[A-Za-z]:\\Users\\[^\\]+$') {continue}
+        foreach ($suffix in @('AppData\Local\Temp','AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup')) {
+            $candidate = [IO.Path]::Combine($account.Path,$suffix)
+            if (Test-IRLocalDirectory $candidate) { $roots += $candidate }
+        }
+    }
+    if ($SystemDirs) {
+        foreach ($candidate in @("$env:SystemRoot\Temp", $env:ProgramData, $env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+            if (Test-IRLocalDirectory $candidate) { $roots += $candidate }
+        }
+    }
+    $roots | Select-Object -Unique
+}
 # ---------- User directory cache ----------
 $global:UserDirCache = $null
 function Get-UserDirs {
     if ($global:UserDirCache) { return $global:UserDirCache }
     $userDirs = @()
-    $drives = Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" -ErrorAction SilentlyContinue | ForEach-Object { $_.DeviceID }
+    $drives = Get-CimInstance Win32_LogicalDisk -OperationTimeoutSec 15 -Filter "DriveType=3" -ErrorAction SilentlyContinue | ForEach-Object { $_.DeviceID }
     if (-not $drives) { $drives = @($env:SystemDrive) }
     foreach ($drive in $drives) {
-        $usersPath = Join-Path $drive "Users"
-        if (Test-Path $usersPath) {
-            $allItems = Get-ChildItem -Path $usersPath -Directory -ErrorAction SilentlyContinue
+        $usersPath = $drive.TrimEnd('\') + '\Users' 
+        if (Test-IRLocalDirectory $usersPath) {
+            $allItems = Get-ChildItem -LiteralPath $usersPath -Directory -ErrorAction SilentlyContinue
             foreach ($user in $allItems) {
+                if ($user.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
                 if ($user.Name -match '^(Public|Default|All Users|.*\$$)' -or $user.Name -like '.*') { continue }
                 $userDirs += @{
                     Path      = $user.FullName
                     Name      = $user.Name
-                    Desktop   = Join-Path $user.FullName "Desktop"
-                    Downloads = Join-Path $user.FullName "Downloads"
                     Temp      = Join-Path $user.FullName "AppData\Local\Temp"
                     AppDataLocal = Join-Path $user.FullName "AppData\Local"
                     AppDataRoaming = Join-Path $user.FullName "AppData\Roaming"
                 }
-            }
-        } else {
-            $userDirs += @{
-                Path      = $drive
-                Name      = ("DRV_" + $drive.Replace(":", ""))
-                Desktop   = $drive
-                Downloads = $drive
-                Temp      = $drive
-                AppDataLocal = $drive
-                AppDataRoaming = $drive
             }
         }
     }
@@ -366,6 +927,19 @@ function Get-UserDirs {
 }
 
 # ---------- Depth-limited Get-ChildItem (PS 4.0 compat) ----------
+$script:scanCache=@{}
+function Get-IRTraceFiles($rootPath,$level) {
+    $index="$rootPath|$level"
+    if (!$script:scanCache.ContainsKey($index)) {
+        $limited=@(Get-ChildItemDepth -Path $rootPath -Depth $level -File | Select-Object -First 30001)
+        if ($limited.Count -gt 30000) {
+            IR-Note 'trace_search' 'truncated' 30000 'per-root file limit'
+            $limited=$limited[0..29999]
+        }
+        $script:scanCache[$index]=$limited
+    }
+    $script:scanCache[$index]
+}
 function Get-ChildItemDepth {
     param(
         [string]$Path,
@@ -376,15 +950,26 @@ function Get-ChildItemDepth {
     )
     # 始终对目录递归下钻，避免带 -Filter 时过滤器把子目录一并过滤掉导致无法深入子文件夹；
     # 过滤器只作用于最终输出的条目，不作用于遍历过程。
+    if (!(Test-IRLocalDirectory $Path)) { return }
     $stack = New-Object System.Collections.Stack
     $stack.Push(@{Path=$Path; CurrentDepth=0})
+    $scanWatch=[Diagnostics.Stopwatch]::StartNew(); $folderBudget=20000
     while ($stack.Count -gt 0) {
+        if ($scanWatch.Elapsed.TotalSeconds -gt 12 -or --$folderBudget -lt 0) { IR-Note 'trace_search' 'truncated' 0 'per-root limit'; break }
         $item = $stack.Pop()
         $currentPath = $item.Path
         $currentDepth = $item.CurrentDepth
-        $children = @(Get-ChildItem -Path $currentPath -ErrorAction SilentlyContinue)
+        try {
+            $children = @(Get-ChildItem -LiteralPath $currentPath -ErrorAction Stop)
+        } catch {
+            $script:skippedTraceFolders++
+            continue
+        }
         foreach ($child in $children) {
+            if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
             if ($child.PSIsContainer) {
+                if ($child.Name -in @('Documents','My Documents','Desktop','Downloads','文档','桌面','下载') -or
+                    $child.Name -match '^OneDrive($| - )') {continue}
                 if (-not $File -and $currentDepth -lt $Depth) {
                     if (-not $Filter -or $child.Name -like $Filter) { $child }
                 }
@@ -392,16 +977,124 @@ function Get-ChildItemDepth {
                     $stack.Push(@{Path=$child.FullName; CurrentDepth=($currentDepth+1)})
                 }
             } else {
+                if ($child.Extension -match '^\.(doc[xm]?|dot[xm]?|xls[xmb]?|xlt[xm]?|ppt[xm]?|pps[xm]?|od[tsp]|pdf|rtf|wps|et|dps|csv|md|pages|numbers|key|zip|7z|rar)$') {continue}
                 if (-not $Filter -or $child.Name -like $Filter) { $child }
             }
         }
     }
 }
 
+# Fixed paths only. This check never opens file contents or follows reparse points.
+function Get-ConfigMetadata {
+    param([string]$Root)
+    foreach ($relative in @(
+        'drivers\etc\hosts','drivers\etc\services','drivers\etc\protocol','drivers\etc\networks',
+        'GroupPolicy\gpt.ini','GroupPolicy\Machine\Registry.pol','GroupPolicy\User\Registry.pol',
+        'inetsrv\config\applicationHost.config','WindowsPowerShell\v1.0\profile.ps1'
+    )) {
+        $row=[ordered]@{Path=$relative;ObservedUtc=[DateTime]::UtcNow.ToString('o');State='present'
+                       Bytes=$null;CreatedUtc='';ModifiedUtc='';Attributes=''}
+        try {
+            $candidate=$Root
+            foreach ($part in $relative.Split('\')) {
+                $candidate=[IO.Path]::Combine($candidate,$part)
+                $attributes=[IO.File]::GetAttributes($candidate)
+                if ($attributes -band [IO.FileAttributes]::ReparsePoint) {
+                    $row.State='reparse_skipped'
+                    break
+                }
+            }
+            if ($row.State -eq 'present') {
+                if ($attributes -band [IO.FileAttributes]::Directory) { $row.State='unexpected_directory' }
+                else {
+                    $fi=[IO.FileInfo]::new($candidate)
+                    $fi.Refresh()
+                    $row.Bytes=$fi.Length
+                    $row.CreatedUtc=$fi.CreationTimeUtc.ToString('o')
+                    $row.ModifiedUtc=$fi.LastWriteTimeUtc.ToString('o')
+                    $row.Attributes=$fi.Attributes.ToString()
+                }
+            }
+        } catch [IO.FileNotFoundException] { $row.State='missing' }
+          catch [IO.DirectoryNotFoundException] { $row.State='missing' }
+          catch [UnauthorizedAccessException] { $row.State='denied' }
+          catch { $row.State='error' }
+        [pscustomobject]$row
+    }
+}
+function Save-ConfigComparison {
+    param($Before,$After,[string]$Output)
+    $lookup=@{}
+    foreach ($item in $Before) { $lookup[$item.Path]=$item }
+    $rows=@(foreach ($b in $After) {
+        $a=$lookup[$b.Path]
+        $diff=@(foreach($key in 'Bytes','CreatedUtc','ModifiedUtc','Attributes') {
+            if ($a.$key -ne $b.$key) { $key }
+        })
+        $state=if (!$a -or $a.State -notin 'present','missing' -or $b.State -notin 'present','missing') {'unverified'}
+               elseif ($a.State -eq 'missing' -and $b.State -eq 'missing') {'absent'}
+               elseif ($a.State -eq 'missing') {'appeared'}
+               elseif ($b.State -eq 'missing') {'disappeared'}
+               elseif ($diff.Count) {'changed'} else {'unchanged'}
+        [pscustomobject][ordered]@{
+            RelativePath=$b.Path;Result=$state;ChangedFields=($diff -join '|')
+            FirstState=$a.State;LastState=$b.State;FirstObservedUtc=$a.ObservedUtc;LastObservedUtc=$b.ObservedUtc
+            FirstBytes=$a.Bytes;LastBytes=$b.Bytes;FirstCreatedUtc=$a.CreatedUtc;LastCreatedUtc=$b.CreatedUtc
+            FirstModifiedUtc=$a.ModifiedUtc;LastModifiedUtc=$b.ModifiedUtc
+            FirstAttributes=$a.Attributes;LastAttributes=$b.Attributes
+        }
+    })
+    $rows | Export-Csv -LiteralPath $Output -NoTypeInformation -Encoding UTF8 -ErrorAction Stop
+    $notChecked=@($rows | Where-Object Result -eq 'unverified').Count
+    $hits=@($rows | Where-Object { $_.Result -in 'changed','appeared','disappeared' }).Count
+    $absent=@($rows | Where-Object Result -eq 'absent').Count
+    $state=if ($notChecked -gt 0) {'partial'} elseif ($rows.Count -eq $absent) {'empty'} else {'ok'}
+    return [ordered]@{status=$state;examined=$rows.Count;changes=$hits;unverified=$notChecked;absent=$absent}
+}
+function Start-OptionalChecks {
+    param([string]$Root)
+    $checks=@{metadata=@{status='off'};regions=@{status='off'};initial=@()}
+    if ($CheckFileMetadata) {
+        try { $checks.initial=@(Get-ConfigMetadata -Root $Root); $checks.metadata=@{status='pending'} }
+        catch { $checks.metadata=@{status='failed'}; Write-Log "[FAIL] Config metadata start: $($_.Exception.Message)" }
+    }
+    return $checks
+}
+function Invoke-RegionCheck {
+    param($Checks,[string]$Dest)
+    if (!$CheckMemoryRegions) {return}
+    try {
+        $Checks.regions=Scan-RWX -V $Dest
+        if (!$Checks.regions.status) { throw "No scan status" }
+    } catch {
+        $Checks.regions=@{status='failed';reason=$_.Exception.Message}
+    }
+    try {
+        $Checks.regions | ConvertTo-Json -Depth 3 | Out-File -LiteralPath "$Dest\memory_region_status.json" -Encoding UTF8 -ErrorAction Stop
+        if ($Checks.regions.status -in 'failed','partial') {
+            "[WARN] Some process regions could not be checked. See memory_region_status.json." |
+                Out-File -LiteralPath "$Dest\memory_regions.FAILED.txt" -Encoding UTF8
+        }
+    } catch { $Checks.regions.status='failed'; Write-Log "[FAIL] Memory status: $($_.Exception.Message)" }
+    Write-Log "[MEM] status=$($Checks.regions.status) checked=$($Checks.regions.checked) skipped=$($Checks.regions.skipped) regions=$($Checks.regions.regions)"
+}
+function Complete-OptionalChecks {
+    param($Checks,[string]$Root,[string]$Dest)
+    if (!$CheckFileMetadata -or $Checks.metadata.status -ne 'pending') {return}
+    try {
+        $end=@(Get-ConfigMetadata -Root $Root)
+        $Checks.metadata=Save-ConfigComparison -Before $Checks.initial -After $end -Output "$Dest\sensitive_file_metadata.csv"
+        Write-Log "[META] status=$($Checks.metadata.status) changes=$($Checks.metadata.changes) unverified=$($Checks.metadata.unverified)"
+    } catch {
+        $Checks.metadata=@{status='failed';reason=$_.Exception.Message}
+        Write-Log "[FAIL] Config metadata: $($_.Exception.Message)"
+    }
+}
+
 # ---------- RWX Memory Scanner ----------
 function Scan-RWX {
+    param([Parameter(Mandatory=$true)][string]$V)
     Write-Log "[MEM] Scanning RWX memory regions..."
-    $V = "$DIR\1_volatile"
     $memType = @'
 using System;
 using System.Runtime.InteropServices;
@@ -413,29 +1106,27 @@ public class MemoryScanner {
     public static extern int VirtualQueryEx(IntPtr hProcess, IntPtr lpAddress, out MEMORY_BASIC_INFORMATION lpBuffer, int dwLength);
     [DllImport("kernel32.dll")]
     public static extern bool CloseHandle(IntPtr hObject);
-    [DllImport("psapi.dll")]
-    public static extern uint GetModuleFileNameEx(IntPtr hProcess, IntPtr hModule, StringBuilder lpFilename, int nSize);
     [StructLayout(LayoutKind.Sequential)]
     public struct MEMORY_BASIC_INFORMATION {
         public IntPtr BaseAddress; public IntPtr AllocationBase; public uint AllocationProtect;
         public IntPtr RegionSize; public uint State; public uint Protect; public uint Type;
     }
     public static string ScanProcessMemory(int pid, string processName) {
-        IntPtr hProcess = OpenProcess(0x0400 | 0x0010, false, pid);
+        IntPtr hProcess = OpenProcess(0x0400, false, pid);
         if (hProcess == IntPtr.Zero) return null;
+        try {
         StringBuilder sb = new StringBuilder();
+        processName = (char)34 + processName.Replace(((char)34).ToString(),new string((char)34,2)) + (char)34;
         IntPtr addr = IntPtr.Zero;
         while (true) {
             MEMORY_BASIC_INFORMATION mbi;
             int ret = VirtualQueryEx(hProcess, addr, out mbi, Marshal.SizeOf(typeof(MEMORY_BASIC_INFORMATION)));
-            if (ret == 0) break;
+            if (ret == 0) { if(addr == IntPtr.Zero) return null; break; }
             long regionSize = mbi.RegionSize.ToInt64();
             if (regionSize <= 0) break;
             if (pid == 4 || pid == 0) { addr = new IntPtr(addr.ToInt64() + regionSize); continue; }
             if (mbi.State == 0x1000 && mbi.Protect == 0x40) {
                 string moduleName = "";
-                StringBuilder modSb = new StringBuilder(260);
-                if (GetModuleFileNameEx(hProcess, mbi.AllocationBase, modSb, 260) > 0) { moduleName = modSb.ToString(); }
                 string protFlags = "";
                 if ((mbi.Protect & 0x10) != 0) protFlags += "PAGE_EXECUTE|";
                 if ((mbi.Protect & 0x20) != 0) protFlags += "PAGE_EXECUTE_READ|";
@@ -451,12 +1142,13 @@ public class MemoryScanner {
             addr = new IntPtr(addr.ToInt64() + regionSize);
             if (addr.ToInt64() <= 0) break;
         }
-        CloseHandle(hProcess);
-        if (sb.Length > 0) return sb.ToString();
-        return null;
+        return sb.ToString();
+        } finally { CloseHandle(hProcess); }
     }
 }
 '@
+    $started=[DateTime]::UtcNow.ToString("o")
+    $report=$null
     $results = @()
     $rwxFailed = $false
     $rwxReason = ""
@@ -466,16 +1158,22 @@ public class MemoryScanner {
         $job = Start-Job -ScriptBlock {
             param($skip, $typeDef)
             try { Add-Type -TypeDefinition $typeDef -ErrorAction Stop } catch { throw }
-            $out = @()
-            Get-Process | Where-Object { $_.Id -gt 4 -and $skip -notcontains $_.ProcessName } | ForEach-Object {
+            $out = New-Object System.Collections.ArrayList
+            $checked=0
+            $skipped=0
+            Get-Process -ErrorAction Stop | Where-Object { $_.Id -gt 4 -and $skip -notcontains $_.ProcessName } | ForEach-Object {
                 try {
                     $result = [MemoryScanner]::ScanProcessMemory($_.Id, $_.ProcessName)
-                    if ($result) {
-                        $out += $result -split "`r?`n" | Where-Object { $_ -ne "" }
+                    if ($null -eq $result) { $skipped++ }
+                    else {
+                        $checked++
+                        if ($result) {
+                            foreach ($line in $result.Split([char]10)) { if ($line.Trim()) { [void]$out.Add($line.TrimEnd()) } }
+                        }
                     }
-                } catch { }
+                } catch { $skipped++ }
             }
-            return $out
+            [pscustomobject]@{checked=$checked;skipped=$skipped;rows=$out.ToArray()}
         } -ArgumentList $skipProcesses, $memType -ErrorAction Stop
     } catch {
         $rwxFailed = $true
@@ -491,7 +1189,13 @@ public class MemoryScanner {
                 $rwxReason = $jobErr
                 $results = $null
             } else {
-                $results = Receive-Job $job
+                $report = Receive-Job $job -ErrorAction SilentlyContinue
+                if (!$report -or $report.checked -lt 1) {
+                    $rwxFailed=$true
+                    $rwxReason="No process could be checked"
+                } else {
+                    $results=@($report.rows | Where-Object { $_ })
+                }
             }
             Remove-Job $job -Force -ErrorAction SilentlyContinue
         } else {
@@ -503,36 +1207,25 @@ public class MemoryScanner {
             }
         }
     }
-    "PID,ProcessName,BaseAddress,SizeKB,Protect,State,Type,ModuleName" | Out-File "$V\process_modules.csv" -Encoding UTF8
-    if ($rwxFailed -or ($null -eq $results -and $rwxFailed)) {
-        "ERROR,$rwxReason,,,,,,," | Out-File "$V\process_modules.csv" -Encoding UTF8 -Append
-        Write-Log "[FAIL] RWX scan failed/timeout: $rwxReason"
-    } elseif ($results -and @($results).Count -gt 0) {
-        $results | ForEach-Object { $_ | Out-File "$V\process_modules.csv" -Encoding UTF8 -Append }
-        $totalRwx = @($results).Count
-        Write-Log "[MEM] RWX alerts: $totalRwx suspicious regions"
-        $results | Select-Object -First 20 | ForEach-Object {
-            $parts = $_.Split(",")
-            if ($parts.Count -ge 4) {
-                Write-Log "[!] RWX: $($parts[1]) PID=$($parts[0]) Base=$($parts[2]) Size=$($parts[3])KB"
-            }
-        }
-        if (@($results).Count -gt 20) { Write-Log "[!] ... total $(@($results).Count) entries, truncated" }
-    } else {
-        Write-Log "[MEM] No RWX memory regions found"
-    }
-    Flush-Log
+    $state=if ($rwxFailed) {'failed'} elseif ($report.skipped -gt 0) {'partial'} else {'ok'}
+    $csv=Join-Path $V "process_modules.csv"
+    "PID,ProcessName,BaseAddress,SizeKB,Protect,State,Type,ModuleName" | Out-File -LiteralPath $csv -Encoding UTF8 -ErrorAction Stop
+    if ($results) { $results | Out-File -LiteralPath $csv -Encoding UTF8 -Append -ErrorAction Stop }
+    $count=if ($rwxFailed) {$null} else {@($results).Count}
+    return [ordered]@{status=$state;started_utc=$started;finished_utc=[DateTime]::UtcNow.ToString("o")
+        checked=[int]$report.checked;skipped=[int]$report.skipped;regions=$count;reason=$rwxReason}
+
 }
 
 # ---------- Targeted collection (v5.3) ----------
 function Invoke-TargetedCollection {
     param(
         [string]$TargetName,
-        [string]$OutRoot,
-        [string]$TargetsDir
+        [string]$OutRoot
     )
     $name = ([string]$TargetName).Trim()
     if (-not $name) { return }
+    if ($name -notmatch '^[\p{L}\p{N}_][\p{L}\p{N}_ .-]{0,63}$') { throw '请检查定向目标名称。' }
     $safeName = $name -replace '[^\w\-.]', '_'
     $extraDir = Join-Path (Join-Path $OutRoot "9_extra") $safeName
     New-Item -ItemType Directory -Force -Path $extraDir | Out-Null
@@ -540,16 +1233,9 @@ function Invoke-TargetedCollection {
 
     $rule = $null
     $ruleFile = ""
-    $candidate = Join-Path $TargetsDir "$name.json"
-    if (-not (Test-Path $candidate) -and $env:TEMP) {
-        $candidate = Join-Path $env:TEMP "$name.json"
-    }
-    if (Test-Path $candidate) {
-        $ruleFile = $candidate
-        try { $rule = Get-Content $ruleFile -Raw -Encoding UTF8 | ConvertFrom-Json }
-        catch { Write-Log "[WARN] 定向规则解析失败: $ruleFile - $($_.Exception.Message)" }
-    } else {
-        Write-Log "[INFO] 未找到规则文件 $name.json，使用通用兜底采集"
+    if ($name -eq "tailscale" -and $TargetRules) {
+        $rule = ConvertFrom-Json -InputObject $TargetRules -ErrorAction Stop
+        $ruleFile = "embedded:tailscale.json"
     }
 
     $keyword = if ($rule -and $rule.keyword) { [string]$rule.keyword } else { $name }
@@ -559,17 +1245,15 @@ function Invoke-TargetedCollection {
     $searchRoots = @(); if ($rule -and $rule.search_roots) { $searchRoots = @($rule.search_roots) }
     $depth = 4; if ($rule -and $rule.search_depth) { $depth = [int]$rule.search_depth }
     $maxFiles = 200; if ($rule -and $rule.max_files) { $maxFiles = [int]$rule.max_files }
-    $hashOnly = @('*.state','*.key','*.pem','*.pfx','*.conf','*.config','*.json','*.db','*.sqlite','*.sqlite3','*.log','*.bak')
-    if ($rule -and $rule.hash_only_paths) { $hashOnly = @($rule.hash_only_paths) }
-    $copyExts = @('.exe','.dll','.sys','.msi','.bat','.cmd','.ps1','.vbs','.js','.jar','.py')
-    if ($rule -and $rule.copy_extensions) { $copyExts = @($rule.copy_extensions) }
+    # Only inventory known program/script types. No arbitrary matched file hashes or copies.
+    $programTypes = @('.exe','.dll','.sys','.msi','.bat','.cmd','.ps1','.vbs','.js','.jar','.py')
 
     # --- Processes ---
     $procs = New-Object System.Collections.ArrayList
     $seenPids = @{}
-    $procTreeAll = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Select-Object ProcessId, Name, CommandLine, ExecutablePath
+    $procTreeAll = Get-CimInstance Win32_Process -OperationTimeoutSec 15 -ErrorAction SilentlyContinue | Select-Object ProcessId, Name, CommandLine, ExecutablePath
     if (-not $procTreeAll) {
-        $procTreeAll = Get-WmiObject Win32_Process -ErrorAction SilentlyContinue | Select-Object ProcessId, Name, CommandLine, ExecutablePath
+        $procTreeAll = Get-IRWmi Win32_Process -ErrorAction SilentlyContinue | Select-Object ProcessId, Name, CommandLine, ExecutablePath
     }
     foreach ($p in @($procTreeAll)) {
         $hit = $false
@@ -591,14 +1275,14 @@ function Invoke-TargetedCollection {
         foreach ($p in @(Get-Process -Name $gpName -ErrorAction SilentlyContinue)) {
             if ($seenPids.ContainsKey([int]$p.Id)) { continue }
             $cmd = ""
-            try { $cmd = (Get-CimInstance Win32_Process -Filter "ProcessId=$($p.Id)" -ErrorAction Stop).CommandLine } catch {
-                try { $cmd = (Get-WmiObject Win32_Process -Filter "ProcessId=$($p.Id)" -ErrorAction Stop).CommandLine } catch { $cmd = "" }
+            try { $cmd = (Get-CimInstance Win32_Process -OperationTimeoutSec 15 -Filter "ProcessId=$($p.Id)" -ErrorAction Stop).CommandLine } catch {
+                try { $cmd = (Get-IRWmi Win32_Process -Filter "ProcessId=$($p.Id)" -ErrorAction Stop).CommandLine } catch { $cmd = "" }
             }
             [void]$procs.Add([PSCustomObject]@{ProcessId=$p.Id; Name=$p.ProcessName; CommandLine=$cmd; ExecutablePath=$p.Path})
         }
     }
     $procRows = @($procs | ForEach-Object {
-        $hash = try { (Get-FileHash $_.ExecutablePath -Algorithm SHA256 -ErrorAction Stop).Hash } catch { "" }
+        $hash = try { if ([IO.Path]::GetExtension($_.ExecutablePath) -eq '.exe') { (Get-FileHash -LiteralPath $_.ExecutablePath -Algorithm SHA256 -ErrorAction Stop).Hash } else { "" } } catch { "" }
         [PSCustomObject]@{PID=$_.ProcessId; Name=$_.Name; Path=$_.ExecutablePath; CommandLine=$_.CommandLine; SHA256=$hash}
     } | Sort-Object PID -Unique)
     if ($procRows.Count -gt 0) { $procRows | Export-Csv "$extraDir\processes.csv" -NoTypeInformation -Encoding UTF8 }
@@ -606,8 +1290,8 @@ function Invoke-TargetedCollection {
 
     # --- Services ---
     $svcPathMap = @{}
-    $w32svc = Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Select-Object Name, PathName
-    if (-not $w32svc) { $w32svc = Get-WmiObject Win32_Service -ErrorAction SilentlyContinue | Select-Object Name, PathName }
+    $w32svc = Get-CimInstance Win32_Service -OperationTimeoutSec 15 -ErrorAction SilentlyContinue | Select-Object Name, PathName
+    if (-not $w32svc) { $w32svc = Get-IRWmi Win32_Service -ErrorAction SilentlyContinue | Select-Object Name, PathName }
     foreach ($ws in @($w32svc)) { if ($ws.Name) { $svcPathMap[[string]$ws.Name] = [string]$ws.PathName } }
     $svcRows = New-Object System.Collections.ArrayList
     foreach ($sn in $svcNames) {
@@ -659,14 +1343,14 @@ function Invoke-TargetedCollection {
     foreach ($r0 in $searchRoots) {
         if (-not $r0) { continue }
         $rp = [Environment]::ExpandEnvironmentVariables($r0)
-        if ($rp -and (Test-Path $rp)) { $roots += $rp }
+        if (Test-IRLocalDirectory $rp) { $roots += $rp }
     }
     if ($roots.Count -eq 0) {
         foreach ($r0 in @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData, $env:LOCALAPPDATA, $env:APPDATA)) {
-            if ($r0 -and (Test-Path $r0)) { $roots += $r0 }
+            if (Test-IRLocalDirectory $r0) { $roots += $r0 }
         }
         foreach ($ud in @(Get-UserDirs)) {
-            foreach ($r0 in @($ud.AppDataLocal, $ud.AppDataRoaming)) { if ($r0 -and (Test-Path $r0)) { $roots += $r0 } }
+            foreach ($r0 in @($ud.AppDataLocal, $ud.AppDataRoaming)) { if (Test-IRLocalDirectory $r0) { $roots += $r0 } }
         }
     }
     $roots = @($roots | Select-Object -Unique)
@@ -674,26 +1358,19 @@ function Invoke-TargetedCollection {
     $fileRows = New-Object System.Collections.ArrayList
     $copiedCount = 0
     foreach ($root in $roots) {
+        if ($SkipFileScan) { break }
         if ($fileRows.Count -ge $maxFiles) { break }
         $remaining = $maxFiles - $fileRows.Count
         $candidates = Get-ChildItemDepth -Path $root -Depth $depth -File |
-            Where-Object { $_.FullName -match [regex]::Escape($keyword) } |
+            Where-Object { $_.Extension -in $programTypes -and $_.FullName -match [regex]::Escape($keyword) } |
             Select-Object -First $remaining
         foreach ($f in $candidates) {
             if ($fileRows.Count -ge $maxFiles) { break }
-            $isHashOnly = $false
-            foreach ($pat in $hashOnly) { if ($f.Name -like $pat -or $f.FullName -like $pat) { $isHashOnly = $true; break } }
-            $hash = try { (Get-FileHash $f.FullName -Algorithm SHA256 -ErrorAction Stop).Hash } catch { "" }
             [void]$fileRows.Add([PSCustomObject]@{
                 FullName=$f.FullName; Name=$f.Name; Length=$f.Length
                 LastWriteTime=$f.LastWriteTime; CreationTime=$f.CreationTime
-                SHA256=$hash; HashOnly=if($isHashOnly){'Yes'}else{'No'}
+                SHA256=""; HashOnly="MetadataOnly"
             })
-            if (-not $isHashOnly -and $copyExts -contains $f.Extension.ToLower()) {
-                $destName = ("{0:D4}_{1}" -f ($fileRows.Count - 1), ($f.Name -replace '[^\w.\-]', '_'))
-                $dest = Join-Path (Join-Path $extraDir "files") $destName
-                try { Copy-Item $f.FullName $dest -Force -ErrorAction Stop; $copiedCount++ } catch {}
-            }
         }
     }
     if ($fileRows.Count -gt 0) { $fileRows | Export-Csv "$extraDir\files.csv" -NoTypeInformation -Encoding UTF8 }
@@ -708,7 +1385,7 @@ function Invoke-TargetedCollection {
         "进程: $($procRows.Count) | 服务: $($svcRows.Count) | 安装软件: $($installed.Count)"
         "文件: $($fileRows.Count) 个（复制 $copiedCount，仅哈希/元数据 $notCopied）| 注册表键: $($regKeys.Count)（成功 $regCount）"
         ""
-        "敏感文件默认仅记录 SHA256/元数据，不复制原始内容。"
+        "定向文件搜索只记录匹配程序和脚本的元数据，不打开正文或复制原文件。"
     ) | Out-File "$extraDir\summary.txt" -Encoding UTF8
 
     $m9files = Get-ChildItem $extraDir -Recurse -File -ErrorAction SilentlyContinue
@@ -720,14 +1397,26 @@ function Invoke-TargetedCollection {
 
 # ===== Main =====
 try {
+    $captureStartedUtc = [DateTime]::UtcNow.ToString("o")
     $fmt = "yyyy-MM-dd HH:mm:ss"
-    Show-Progress -T "应急取证采集 v5.4.0" -P 0 -S "正在初始化..."
+    Show-Progress -T "应急取证采集 v5.4.0.5" -P 0 -S "正在初始化..."
     Write-Log "[=== Collection started $(Get-Date -Format $fmt) ===]"
     Write-Log "Host: $HOSTNAME | PS: $($PSVersionTable.PSVersion)"
      $DeepForensic = $true
-     Write-Log "Mode: full-depth=always IncludeSensitive=$IncludeSensitive SkipFileScan=$SkipFileScan IncludeSystemDirs=$IncludeSystemDirs ScanDepth=$ScanDepth CaptureDeletedProcessMemory=$CaptureDeletedProcessMemory RecoverClearedLogs=$RecoverClearedLogs"
+     Write-Log "Mode: full-depth=always SkipFileScan=$SkipFileScan IncludeSystemDirs=$IncludeSystemDirs ScanDepth=$ScanDepth RecoverClearedLogs=$RecoverClearedLogs"
 
-    New-Item -ItemType Directory -Force -Path $BASE | Out-Null
+    if ((Test-Path -LiteralPath $BASE) -and ((Get-Item -LiteralPath $BASE -Force -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        $LOG=$null
+        throw "输出目录不能是重解析点。"
+    }
+    New-Item -ItemType Directory -Force -Path $BASE -ErrorAction Stop | Out-Null
+    foreach ($existing in @($DIR,$ZIP,"$ZIP.partial","$ZIP.sha256","$ZIP.status.log")) {
+        if (Test-Path -LiteralPath $existing) {
+            $LOG = $null
+            throw "已有同名输出，未覆盖。请稍后重试。"
+        }
+    }
+    New-Item -ItemType Directory -Path $DIR -ErrorAction Stop | Out-Null
     @("$DIR\1_volatile","$DIR\2_accounts","$DIR\3_persistence",
       "$DIR\3_persistence\com_hijack","$DIR\3_persistence\dll_hijack",
       "$DIR\5_filesystem","$DIR\5_filesystem\ransomware_vss",
@@ -747,18 +1436,22 @@ try {
             [switch]$ExpectOutput
         )
         $files = @(Get-ChildItem $Dir -Recurse -File -ErrorAction SilentlyContinue)
+        # 同一目录沿用旧版名称。两个阶段分别计数，不将系统信息重复计入事件日志。
+        if ($ModuleId -eq "7") {
+            $files = @($files | Where-Object { -not $systemInventory.ContainsKey($_.FullName) })
+        }
         $reasons = New-Object System.Collections.ArrayList
         foreach ($n in @($Notes)) { if ($n) { [void]$reasons.Add([string]$n) } }
-        $failedNames = @($files | Where-Object { $_.Name -like "*.FAILED.txt" } | Select-Object -ExpandProperty Name)
+        $failedNames = @($files | Where-Object { $_.Name -match '\.(FAILED|LOCKED|DENIED|UNAVAILABLE)\.txt$'  } | Select-Object -ExpandProperty Name)
         foreach ($fn in $failedNames) { [void]$reasons.Add($fn) }
         foreach ($f in $files) {
             if ($f.Name -like "*.FAILED.txt") { continue }
-            if ($f.Length -gt 2MB) { continue }
+            if ($f.Length -gt 2MB -or $f.Extension -ne '.txt') { continue }
              try {
                  $head = Get-Content -LiteralPath $f.FullName -TotalCount 8 -ErrorAction Stop
                  $blob = (($head | Select-Object -First 8) -join " ")
                  if ($blob.Length -gt 200) { $blob = $blob.Substring(0, 200) }
-                 if ($blob -match '^\[(ERROR|FAIL)\]|^\(Error:|^\(Timeout') {
+                 if ($blob -match '^\[(ERROR|FAIL|PARTIAL|TIMEOUT)\]|^\(Error:|^\(Timeout') {
                      $one = ($blob -replace '\s+', ' ').Trim()
                      if ($one.Length -gt 160) { $one = $one.Substring(0, 160) }
                      [void]$reasons.Add("$($f.Name): $one")
@@ -782,8 +1475,9 @@ try {
         }
         Add-ModuleStatus -ModuleId $ModuleId -Name $Name -Status $status -Error $err -FileCount $files.Count -TotalBytes $sumBytes
     }
+    $checks=Start-OptionalChecks -Root ([Environment]::SystemDirectory)
     $TEMP_SNAP = Join-Path $DIR "temp_mei_before.csv"
-    Get-ChildItem "$env:TEMP\_MEI*" -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+    Get-ChildItem -LiteralPath $env:TEMP -Filter "_MEI*" -Directory -ErrorAction SilentlyContinue | Where-Object { !($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } | ForEach-Object {
         [PSCustomObject]@{ FullName = $_.FullName; LastWrite = $_.LastWriteTime; Created = $_.CreationTime }
     } | Export-Csv $TEMP_SNAP -NoTypeInformation -Encoding UTF8
     Write-Log "[OK] TEMP_MEI packer snapshot"
@@ -791,98 +1485,51 @@ try {
     # ===== 1. Volatile data =====
     Show-Progress -P 2 -S "[1/9] 网络连接..."
     $V = "$DIR\1_volatile"
+    $netObservedUtc = [DateTime]::UtcNow.ToString("o")
     IR-Run "netstat-ano" "netstat.exe -ano" "$V\netstat_ano.txt"
+    $procObservedUtc = [DateTime]::UtcNow.ToString("o")
+    try {
+        $procTree = Get-CimInstance Win32_Process -OperationTimeoutSec 15 -ErrorAction Stop |
+            Select-Object ProcessId, ParentProcessId, Name, CommandLine, ExecutablePath,
+                @{Name='CreationTimeUtc';Expression={if ($_.CreationDate) {$_.CreationDate.ToUniversalTime().ToString('o')}}},
+                @{Name='ObservedUtc';Expression={$procObservedUtc}}
+        if (-not $procTree) { throw "Process list empty" }
+        $procTree | Export-Csv "$V\process_tree.csv" -NoTypeInformation -Encoding UTF8 -ErrorAction Stop
+    } catch {
+        "[ERROR] $($_.Exception.Message)" | Out-File "$V\process_tree.FAILED.txt" -Encoding UTF8
+    }
     IR-Run "netstat-anob" "netstat.exe -ano -b" "$V\netstat_anob.txt"
     IR-Run "route" "route.exe print" "$V\route.txt"
     IR-Run "arp" "arp.exe -a" "$V\arp.txt"
     IR-Run "ipconfig" "ipconfig.exe /all" "$V\ipconfig.txt"
     IR-Run "dns" "ipconfig.exe /displaydns" "$V\dns_cache.txt"
     IR-Run "firewall" "netsh.exe advfirewall show allprofiles" "$V\firewall.txt"
-    IR-Run "hosts" "cmd.exe /c type $env:SystemRoot\System32\drivers\etc\hosts" "$V\hosts.txt"
+    try {Copy-Item -LiteralPath "$env:SystemRoot\System32\drivers\etc\hosts" -Destination "$V\hosts.txt" -ErrorAction Stop} catch {IR-Note hosts denied 0 $_.Exception.Message}
     IR-Run "net-use" "net.exe use" "$V\net_use.txt"
     IR-Run "net-session" "net.exe session" "$V\net_sessions.txt"
-    IR-Run-Timed "net-view" "net.exe view /all" "$V\net_view.txt" -TimeoutSec 20
+    "[SKIP] 本地测试不主动枚举网络邻居。" | Out-File "$V\net_view.txt" -Encoding UTF8
     IR-Run "net-share" "net.exe share" "$V\net_share.txt"
     IR-Run "sessions" "qwinsta.exe" "$V\sessions.txt"
 
     Show-Progress -P 6 -S "[1/9] 进程列表..."
     IR-Run "tasklist" "tasklist.exe /v /fo csv" "$V\tasklist.csv"
     IR-Run "tasklist-svc" "tasklist.exe /svc" "$V\tasklist_svc.txt"
-    $procTree = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Select-Object ProcessId, ParentProcessId, Name, CommandLine, ExecutablePath
-     if ($procTree) { $procTree | Export-Csv "$V\process_tree.csv" -NoTypeInformation -Encoding UTF8 }
- 
-     if ($CaptureDeletedProcessMemory) {
-         Show-Progress -P 8 -S "[1/9] 提取进程内存..."
-         $memDir = Join-Path $DIR "8_memory\process_dumps"
-         New-Item -ItemType Directory -Force -Path $memDir | Out-Null
-         $memRows = New-Object System.Collections.ArrayList
-         $excluded = @('System','Registry','Secure System','Memory Compression','Idle','System Idle Process')  # 仅排除空闲/内核进程；svchost/lsass 等注入高发进程保留
-         $candidates = @($procTree | Where-Object { $_.ProcessId -gt 4 -and $_.Name -and ($excluded -notcontains $_.Name) })
-         foreach ($proc in $candidates) {
-             $image = [string]$proc.ExecutablePath
-             $deleted = [string]((-not $image) -or (-not (Test-Path -LiteralPath $image)))
-             $safe = ($proc.Name -replace '[^\w.-]', '_')
-             $dest = Join-Path $memDir ("{0}_{1}.dmp" -f $proc.ProcessId, $safe)
-             $state = "captured"
-             $detail = ""
-             try {
-                 if (-not ("IRDumpNative" -as [type])) {
-                     Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-public static class IRDumpNative {
-  [DllImport("dbghelp.dll", SetLastError=true)]
-  public static extern bool MiniDumpWriteDump(IntPtr process, uint processId, IntPtr file, uint dumpType, IntPtr exceptionParam, IntPtr userStreamParam, IntPtr callbackParam);
-  [DllImport("kernel32.dll", SetLastError=true)]
-  public static extern IntPtr OpenProcess(uint access, bool inheritHandle, uint processId);
-  [DllImport("kernel32.dll", SetLastError=true)]
-  public static extern bool CloseHandle(IntPtr handle);
-}
-"@
-                 }
-                  # 直接申请 VM_READ 权限，比 Get-Process.Handle 更可靠
-                  $hProc = [IRDumpNative]::OpenProcess(0x0410, $false, [uint32]$live.Id)
-                  if ($hProc -eq [IntPtr]::Zero) { throw ("OpenProcess failed: " + [Runtime.InteropServices.Marshal]::GetLastWin32Error()) }
-                 $fs = [IO.File]::Create($dest)
-                 try {
-                     $ok = [IRDumpNative]::MiniDumpWriteDump($hProc, [uint32]$live.Id, $fs.SafeFileHandle.DangerousGetHandle(), 2, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero)
-                     if (-not $ok) { throw ("MiniDumpWriteDump failed: " + [Runtime.InteropServices.Marshal]::GetLastWin32Error()) }
-                 } finally { $fs.Close(); [void][IRDumpNative]::CloseHandle($hProc) }
-             } catch {
-                 $state = "failed"
-                 $detail = $_.Exception.Message
-                 Set-Content "$dest.FAILED.txt" $detail -Encoding UTF8
-             }
-             [void]$memRows.Add([PSCustomObject]@{PID=$proc.ProcessId; Name=$proc.Name; Image=$image; ImageDeleted=$deleted; CommandLine=$proc.CommandLine; State=$state; Detail=$detail})
-         }
-         if ($memRows.Count -eq 0) { [void]$memRows.Add([PSCustomObject]@{PID=''; Name=''; Image=''; ImageDeleted=''; CommandLine=''; State='none'; Detail='No eligible user process'}) }
-         $memRows | Export-Csv (Join-Path $memDir "process_dumps.csv") -NoTypeInformation -Encoding UTF8
-         $memOk = @($memRows | Where-Object { $_.State -eq "captured" }).Count
-         $memFail = @($memRows | Where-Object { $_.State -eq "failed" }).Count
-         Add-StageResult -ModuleId "8_memory" -Name "Process Memory Dumps" -Dir $memDir -Notes @("captured=$memOk failed=$memFail total=$($memRows.Count)") -ExpectOutput
-         if ($memFail -gt 0) {
-             $idx = $moduleStatus.Count - 1
-             if ($idx -ge 0 -and $moduleStatus[$idx].module_id -eq "8_memory") {
-                 $moduleStatus[$idx].status = "partial"
-                 $moduleStatus[$idx].error = "failed dumps: $memFail"
-             }
-         }
-         Write-Log "[OK] Process memory dumps: captured=$memOk failed=$memFail"
-
-     }
 
     # --- netstat delayed comparison ---
-    Start-Sleep -Seconds 30
+    $delay=[Math]::Max(0.0,30.0-([DateTime]::UtcNow-[DateTime]::Parse($netObservedUtc).ToUniversalTime()).TotalSeconds)
+    if ($delay -gt 0) { Start-Sleep -Milliseconds ([int]($delay*1000)) }
     $NET2 = Join-Path $DIR "netstat_ano_delayed.txt"
     $NET2b = Join-Path $DIR "netstat_anob_delayed.txt"
-    try { netstat -ano 2>&1 | Out-File $NET2 -Encoding UTF8; Write-Log "[OK] delayed netstat (ano)" } catch { Write-Log "[FAIL] delayed netstat (ano)" }
-    try { netstat -anob 2>&1 | Out-File $NET2b -Encoding UTF8; Write-Log "[OK] delayed netstat (anob)" } catch { Write-Log "[FAIL] delayed netstat (anob)" }
+    IR-Exec 'delayed_netstat_ano' 'netstat.exe -ano' $NET2
+    IR-Exec 'delayed_netstat_anob' 'netstat.exe -anob' $NET2b
+    try {IR-NetDelta "$V\netstat_ano.txt" $NET2 $DIR} catch { IR-Note 'net_delta' 'partial' 0 $_.Exception.Message }
+
     try {
         $beforeLines = Get-Content (Join-Path $DIR "1_volatile\netstat_ano.txt") -Encoding UTF8 -ErrorAction SilentlyContinue
         $afterLines = Get-Content $NET2 -Encoding UTF8 -ErrorAction SilentlyContinue
         if ($beforeLines -and $afterLines) {
             $newConn = $afterLines | Where-Object { $_ -and $_ -notin $beforeLines }
-            if ($newConn) { $newConn | Out-File (Join-Path $DIR "netstat_new_connections.txt") -Encoding UTF8; Write-Log "[ALERT] Found $($newConn.Count) new connections" }
+            if ($newConn) { $newConn | Out-File (Join-Path $DIR "netstat_new_connections.txt") -Encoding UTF8; Write-Log "[INFO] $($newConn.Count) network snapshot differences including state changes" }
             else { Write-Log "[OK] No connection changes" }
         }
     } catch { Write-Log "[INFO] Connection comparison failed" }
@@ -924,7 +1571,12 @@ public static class IRDumpNative {
         $b = [System.IO.Path]::GetFileNameWithoutExtension($_.Path)
         $is = @()
         foreach ($x in $sq) { if ($b -match $x.regex) { $is += $x.desc + " ('$b')" } }
-        if (-not (Test-MicrosoftSigned $_.Path)) {
+        $verified=Get-CachedSignature $_.Path
+        $issuer=if ($verified -and $verified.SignerCertificate) { $verified.SignerCertificate.GetNameInfo('SimpleName',$false) }else{''}
+        $expectedName=($verified.Status -eq 'Valid') -and (
+            ($b -eq 'codex' -and $issuer -match '^OpenAI\b' -and $_.Path -like "$env:ProgramFiles\WindowsApps\OpenAI.Codex_*\*") -or
+            ($b -eq 'vmnat' -and $issuer -match '^VMware\b' -and $_.Path -in @("$env:SystemRoot\SysWOW64\vmnat.exe","$env:SystemRoot\System32\vmnat.exe")))
+        if (!$expectedName -and !(Test-MicrosoftSigned $_.Path)) {
             $matched = Compare-ProcessName -BN $b
             if ($matched) { $is += $matched }
         }
@@ -939,9 +1591,9 @@ public static class IRDumpNative {
     # --- Packer detection ---
     $PACK = Join-Path $DIR "process_packer_detect.csv"
     $packerEntries = @()
-    $meiDirs = Get-ChildItem "$env:TEMP\_MEI*" -Directory -ErrorAction SilentlyContinue
+    $meiDirs = Get-ChildItem -LiteralPath $env:TEMP -Filter "_MEI*" -Directory -ErrorAction SilentlyContinue | Where-Object { !($_.Attributes -band [IO.FileAttributes]::ReparsePoint) }
     foreach ($md in $meiDirs) {
-        $meiFiles = Get-ChildItem $md.FullName -File -ErrorAction SilentlyContinue
+        $meiFiles = Get-ChildItem -LiteralPath $md.FullName -File -ErrorAction SilentlyContinue
         $hasPyArmor = ($meiFiles | Where-Object { $_.Name -match "pyarmor|pytransform" }) -ne $null
         $hasPython = ($meiFiles | Where-Object { $_.Name -match "python3" }) -ne $null
         $packerEntries += [PSCustomObject]@{
@@ -953,7 +1605,7 @@ public static class IRDumpNative {
             HasPython = if($hasPython){"Yes"}else{"No"}
         }
     }
-    Get-Process | Where-Object { $_.Path } | ForEach-Object {
+    Get-Process | Where-Object { $_.Path -and [IO.Path]::GetExtension($_.Path) -eq ".exe" } | ForEach-Object {
         try {
             $procBytes = [System.IO.File]::ReadAllBytes($_.Path)
             $textStart = [System.Text.Encoding]::UTF8.GetString($procBytes, 0, [Math]::Min(4096, $procBytes.Length))
@@ -995,7 +1647,7 @@ public static class IRDumpNative {
     try { $ns = netstat.exe -ano 2>$null; $ns | Where-Object { foreach($rp in $ratPorts){if($_ -match ":$rp\s"){return $true}}; $false } | Out-File "$V\rat_port_connections.txt" -Encoding UTF8 } catch {}
 
     # --- RWX scan ---
-    Scan-RWX
+    Invoke-RegionCheck -Checks $checks -Dest $V
     Show-Progress -P 17 -S "[1/9] 进程完成"
     Flush-Log
 
@@ -1007,7 +1659,7 @@ public static class IRDumpNative {
     IR-Run "users" "net.exe user" "$A\users.txt"
     IR-Run "admins" "net.exe localgroup administrators" "$A\admin_group.txt"
     if (Get-Command Get-LocalUser -ErrorAction SilentlyContinue) {
-        Get-LocalUser | Select-Object Name, Enabled, PasswordLastSet, LastLogon | Export-Csv "$A\local_users.csv" -NoTypeInformation -Encoding UTF8
+        Get-LocalUser | Select-Object Name, SID, Enabled, PasswordLastSet, LastLogon | Export-Csv "$A\local_users.csv" -NoTypeInformation -Encoding UTF8
     } else {
         net user | Out-File "$A\local_users_fallback.txt" -Encoding UTF8
     }
@@ -1016,11 +1668,11 @@ public static class IRDumpNative {
     # WMI账号枚举 — 走WMI路径，可绕过NetUserEnum API hook
     try {
         if (Get-Command Get-CimInstance -ErrorAction SilentlyContinue) {
-            $wmiUsers = Get-CimInstance Win32_UserAccount | Select-Object Name, FullName, SID, Disabled, PasswordRequired, LocalAccount, Domain
+            $wmiUsers = Get-CimInstance Win32_UserAccount -Filter 'LocalAccount=True' -OperationTimeoutSec 12 -ErrorAction Stop | Select-Object Name, FullName, SID, Disabled, PasswordRequired, LocalAccount, Domain
             $wmiUsers | Export-Csv "$A\wmi_users.csv" -NoTypeInformation -Encoding UTF8
             Write-Log "[OK] WMI账号枚举: $($wmiUsers.Count)个"
         } else {
-            $wmiUsers = Get-WmiObject Win32_UserAccount | Select-Object Name, FullName, SID, Disabled, PasswordRequired, LocalAccount, Domain
+            $wmiUsers = Get-IRWmi Win32_UserAccount -Filter 'LocalAccount=True' -ErrorAction Stop | Select-Object Name, FullName, SID, Disabled, PasswordRequired, LocalAccount, Domain
             $wmiUsers | Export-Csv "$A\wmi_users.csv" -NoTypeInformation -Encoding UTF8
             Write-Log "[OK] WMI账号枚举: $($wmiUsers.Count)个"
         }
@@ -1031,7 +1683,7 @@ public static class IRDumpNative {
 
     # ProfileList注册表用户枚举 — 所有登录过的用户都有配置记录
     try {
-        $profileList = "Registry::HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList"
+        $profileList = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList"
         $profiles = Get-ChildItem $profileList -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^S-1-5-21-' } | ForEach-Object {
             $prop = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
             $userName = ""
@@ -1045,73 +1697,33 @@ public static class IRDumpNative {
         Write-Log "[FAIL] ProfileList读取"
     }
 
-    # 克隆账号检测（SAM注册表F键值 vs SID对比）
-    # 原理: 普通用户的SID对应普通权限，但攻击者可复制管理员F值覆盖普通用户F值
-    #       导致系统检查SID时认为普通用户，但登录时拥有管理员权限
-    try {
-        $samPath = "HKLM\SAM\SAM\Domains\Account\Users"
-        $samUsers = reg.exe query $samPath /s 2>&1 | Select-String "^HKLM" | ForEach-Object { $_.Line.Trim() }
-        if ($samUsers) {
-            $cloneAlerts = @()
-            foreach ($su in $samUsers) {
-                $rid = $su -replace ".*\\([^\\]+)$", "`$1"
-                if ($rid -match "^(00000|01F4)$") { continue }
-                $fData = reg.exe query "$su" /v F 2>&1 | Select-String "F\s+REG_BINARY"
-                if (-not $fData) { continue }
-                $fHex = ($fData.Line -replace ".*REG_BINARY\s+","").Trim()
-                if ($fHex.Length -gt 40) {
-                    $aceFlags = $fHex.Substring(24, 2)
-                    if ($aceFlags -eq "1F") {
-                        try {
-                            $userName = reg.exe query "$su" /v ProfilePath 2>&1 | Select-String "ProfilePath" | ForEach-Object { ($_ -split "\s+")[-1] }
-                            if (-not $userName) { $userName = reg.exe query "$su" /v "SAM\Account\Name" 2>&1 | Select-String "Account" | ForEach-Object { ($_ -split "\s+")[-1] } }
-                            $userName = $userName -replace ".*\\([^\\]+)$", "`$1"
-                        } catch { $userName = "RID_$rid" }
-                        $cloneAlerts += "[CLONE] 可疑账号: $userName (RID=$rid) 管理员权限F键值"
-                    }
-                }
-            }
-            if ($cloneAlerts.Count -gt 0) {
-                $cloneAlerts | Out-File "$A\sam_clone_accounts.txt" -Encoding UTF8
-                $cloneAlerts | ForEach-Object { Write-Log "[ALERT] $_" }
-            } else {
-                "[OK] SAM注册表F键值校验: 未发现克隆账号" | Out-File "$A\sam_clone_accounts.txt" -Encoding UTF8
-                Write-Log "[OK] SAM注册表F键值校验: 未发现克隆账号"
-            }
-        } else {
-            "[SKIP] SAM注册表无法读取（需要SYSTEM权限，当前仅为管理员）" | Out-File "$A\sam_clone_accounts.txt" -Encoding UTF8
-            Write-Log "[INFO] SAM注册表无法读取，跳过克隆账号检测"
-        }
-    } catch {
-        "[ERROR] SAM注册表读取失败: $($_.Exception.Message)" | Out-File "$A\sam_clone_accounts.txt" -Encoding UTF8
-        Write-Log "[FAIL] SAM注册表检测出错: $($_.Exception.Message)"
-    }
+    "[SKIP] 本地测试版仅使用多源账号交叉比对。" | Out-File "$A\sam_clone_accounts.txt" -Encoding UTF8
 
-    # 多源交叉比对: net user vs WMI vs ProfileList
-    try {
-        $netNames = @(); net.exe user 2>$null | ForEach-Object { if ($_ -match '^\s*\w+') { $netNames += $_.Trim() } }
-        $wmiNames = @(); if (Test-Path "$A\wmi_users.csv") { try { Import-Csv "$A\wmi_users.csv" -Encoding UTF8 -ErrorAction Stop | ForEach-Object { $wmiNames += $_.Name } } catch {} }
-        $profNames = @(); if (Test-Path "$A\profilelist_users.csv") { try { Import-Csv "$A\profilelist_users.csv" -Encoding UTF8 -ErrorAction Stop | ForEach-Object { if ($_.UserName) { $profNames += $_.UserName } } } catch {} }
-        $alerts = @()
-        # net user有但WMI没有 → WMI可能被hook
-        $onlyNet = $netNames | Where-Object { $_ -notin $wmiNames -and $_ -notmatch '命令|成功|账户|账号|user|account|for|command|completed|\\|\$' }
-        if ($onlyNet) { $onlyNet | ForEach-Object { $alerts += "[net独有] $_ — net可见WMI不可见, WMI可能异常" } }
-        # WMI有但net user没有 → NetUserEnum API可能被hook
-        $onlyWMI = $wmiNames | Where-Object { $_ -notin $netNames -and $_ -notmatch '^(SYSTEM|LOCAL|NETWORK|SERVICE)' }
-        if ($onlyWMI) { $onlyWMI | ForEach-Object { $alerts += "[WMI独有高危] $_ — 仅WMI可见, 可能NetUserEnum被Hook隐藏" } }
-        # ProfileList有但net和WMI都没有 → 登录过的隐藏账户
-        $onlyProf = $profNames | Where-Object { $_ -notin $netNames -and $_ -notin $wmiNames -and $_ -notmatch '^(Public|Default|All Users|TEMP|\.NET|systemprofile|LocalService|NetworkService)' }
-        if ($onlyProf) { $onlyProf | ForEach-Object { $alerts += "[Profile独有高危] $_ — 有用户目录且登录过但API不可见, 疑似rootkit隐藏" } }
-        if ($alerts.Count -gt 0) {
-            $alerts | Out-File "$A\hidden_account_crosscheck.txt" -Encoding UTF8
-            $alerts | ForEach-Object { Write-Log "[ALERT] $_" }
-        } else {
-            "[OK] 多源交叉比对: net user/WMI/ProfileList 三方数据一致" | Out-File "$A\hidden_account_crosscheck.txt" -Encoding UTF8
-            Write-Log "[OK] 多源交叉比对: 三方一致"
-        }
-    } catch {
-        "[ERROR] 多源交叉比对异常: $($_.Exception.Message)" | Out-File "$A\hidden_account_crosscheck.txt" -Encoding UTF8
-    }
+    IR-CheckAccounts $A
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
     Show-Progress -P 22 -S "[2/9] 账号完成"
     Flush-Log
 
@@ -1120,8 +1732,9 @@ public static class IRDumpNative {
     # ===== 3. Persistence =====
     Show-Progress -P 23 -S "[3/9] 注册表自启动..."
     $P = "$DIR\3_persistence"
-    @("HKLM\Software\Microsoft\Windows\CurrentVersion\Run","HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-      "HKLM\Software\Microsoft\Windows\CurrentVersion\RunOnce","HKCU\Software\Microsoft\Windows\CurrentVersion\RunOnce",
+    IR-RunKeys $P
+    @(
+
       "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
       "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options",
       "HKLM\SYSTEM\CurrentControlSet\Control\Session Manager",
@@ -1132,9 +1745,10 @@ public static class IRDumpNative {
     Show-Progress -P 28 -S "[3/9] 服务/计划任务/WMI..."
     IR-Run "services" "sc.exe query type= service state= all" "$P\services.txt"
     IR-Run "schtasks" "schtasks.exe /query /fo CSV /v" "$P\schtasks.csv"
-    try { Get-WmiObject -Class __EventFilter -Namespace root\subscription -ErrorAction Stop | Select-Object Name, Query, QueryLanguage | Out-File "$P\wmi_filters.txt" -Encoding UTF8 } catch {}
-    try { Get-WmiObject -Class CommandLineEventConsumer -Namespace root\subscription -ErrorAction SilentlyContinue | Select-Object Name, CommandLineTemplate, ExecutablePath | Out-File "$P\wmi_consumers.txt" -Encoding UTF8 } catch {}
-    try { Get-WmiObject -Class __FilterToConsumerBinding -Namespace root\subscription -ErrorAction SilentlyContinue | Select-Object Filter, Consumer | Out-File "$P\wmi_bindings.txt" -Encoding UTF8 } catch {}
+    try { Get-IRWmi -Class __EventFilter -Namespace root\subscription -ErrorAction Stop | Select-Object Name, Query, QueryLanguage | Out-File "$P\wmi_filters.txt" -Encoding UTF8 } catch {}
+    try { Get-IRWmi -Class CommandLineEventConsumer -Namespace root\subscription -ErrorAction SilentlyContinue | Select-Object Name, CommandLineTemplate, ExecutablePath | Out-File "$P\wmi_consumers.txt" -Encoding UTF8 } catch {}
+    try { Get-IRWmi -Class __FilterToConsumerBinding -Namespace root\subscription -ErrorAction SilentlyContinue | Select-Object Filter, Consumer | Out-File "$P\wmi_bindings.txt" -Encoding UTF8 } catch {}
+    IR-WmiExtras $P
     Show-Progress -P 32 -S "[3/9] 计划任务XML..."
     IR-RegExport "HKLM\System\CurrentControlSet\Control\Session Manager\AppCertDlls" "$P\appcert_dlls.txt"
     IR-RegExport "HKLM\Software\Microsoft\Windows NT\CurrentVersion\Windows" "$P\appinit_dlls.txt"
@@ -1153,16 +1767,16 @@ public static class IRDumpNative {
     reg.exe export "HKCU\SOFTWARE\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache" "$P\muicache.reg" 2>$null
     reg.exe export "HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU" "$P\runmru.reg" 2>$null
     IR-Run "bits-list" "bitsadmin.exe /list /allusers" "$P\bits_jobs.txt"
-    IR-Run "accessibility" "cmd.exe /c dir /s /b $env:SystemRoot\System32\sethc.exe $env:SystemRoot\System32\utilman.exe $env:SystemRoot\System32\osk.exe $env:SystemRoot\System32\DisplaySwitch.exe $env:SystemRoot\System32\AtBroker.exe" "$P\accessibility_check.txt"
+    @('sethc.exe','utilman.exe','osk.exe','magnify.exe','narrator.exe') | ForEach-Object { $bin=Join-Path ([Environment]::SystemDirectory) $_; if ([IO.File]::Exists($bin)) {$bin} } | Out-File "$P\accessibility_check.txt" -Encoding UTF8
 
     # --- services detail ---
     try {
         $svcDetail = $null
         if (Get-Command Get-CimInstance -ErrorAction SilentlyContinue) {
-            $svcDetail = Get-CimInstance Win32_Service -ErrorAction Stop | Select-Object Name, DisplayName, State, StartMode, PathName, StartName
+            $svcDetail = Get-CimInstance Win32_Service -OperationTimeoutSec 15 -ErrorAction Stop | Select-Object Name, DisplayName, State, StartMode, PathName, StartName
         }
         if (-not $svcDetail) {
-            $svcDetail = Get-WmiObject Win32_Service -ErrorAction Stop | Select-Object Name, DisplayName, State, StartMode, PathName, StartName
+            $svcDetail = Get-IRWmi Win32_Service -ErrorAction Stop | Select-Object Name, DisplayName, State, StartMode, PathName, StartName
         }
         $svcDetail | Export-Csv "$P\services_detail.csv" -NoTypeInformation -Encoding UTF8
         Write-Log "[OK] services_detail: $(@($svcDetail).Count)"
@@ -1181,9 +1795,9 @@ public static class IRDumpNative {
     }
     $startupDirs += (Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs\StartUp")
     foreach ($sd in @($startupDirs | Select-Object -Unique)) {
-        if (-not (Test-Path $sd)) { continue }
+        if (!(Test-IRLocalDirectory $sd)) { continue }
         foreach ($sf in @(Get-ChildItem -LiteralPath $sd -Force -ErrorAction SilentlyContinue)) {
-            if ($sf.PSIsContainer) { continue }
+            if ($sf.PSIsContainer -or ($sf.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
             $lt = ""
             if ($wsh -and $sf.Extension -eq ".lnk") {
                 try { $lt = $wsh.CreateShortcut($sf.FullName).TargetPath } catch { $lt = "" }
@@ -1274,23 +1888,31 @@ public static class IRDumpNative {
 
     # 3b-3 伪装服务：Rd_Service / 版本号服务名 / 指向 ProgramData\host 或 Visual C++
     try {
-        Get-CimInstance Win32_Service -ErrorAction SilentlyContinue |
+        Get-CimInstance Win32_Service -OperationTimeoutSec 15 -ErrorAction SilentlyContinue |
             Where-Object { $_.PathName -match 'ProgramData\\host' -or $_.PathName -match 'Microsoft Visual C\+\+' -or $_.Name -eq 'Rd_Service' -or $_.Name -match '^\d+\.\d+\.\d+\.\d+$' } |
             Select-Object Name, DisplayName, PathName, StartMode | Format-List | Out-File "$P\suspicious_rmm_services.txt" -Encoding UTF8
         Write-Log "[OK] 伪装服务排查"
     } catch { '(error) ' + $_.Exception.Message | Out-File "$P\suspicious_rmm_services.txt" -Encoding UTF8 }
 
+    $script:skippedTraceFolders=0
     # 3b-4 成对同尺寸不透明文件（patch.dat / patch.resources，ScreenConnect 侧加载特征）
-    try {
-        Get-ChildItem -Path 'C:\Program Files*', 'C:\ProgramData*', $env:TEMP -Recurse -Filter 'patch.*' -ErrorAction SilentlyContinue |
-            Group-Object Length | Where-Object { $_.Count -gt 1 -and ([int64]$_.Name % 16 -eq 0) } |
-            ForEach-Object { $_.Group | Select-Object FullName, Length } | Format-Table -AutoSize | Out-File "$P\opaque_paired_files.txt" -Encoding UTF8
-        Write-Log "[OK] 成对不透明文件排查"
-    } catch { '(error) ' + $_.Exception.Message | Out-File "$P\opaque_paired_files.txt" -Encoding UTF8 }
+    if ($SkipFileScan) {IR-Note 'paired_files' 'skipped' 0 'SkipFileScan'}
+    else {
+        try {
+            $pairRoots=Get-IRTraceRoots -Profiles (Get-UserDirs) -SystemDirs:$IncludeSystemDirs
+            $pairs=@(foreach($rootPath in $pairRoots){ Get-IRTraceFiles $rootPath $ScanDepth | Where-Object {$_.Name -like 'patch.*' -and $_.Length -gt 0 -and $_.Length % 16 -eq 0} })
+            $pairs | Group-Object DirectoryName,Length | Where-Object {$_.Count -gt 1} | ForEach-Object { $_.Group | Select-Object FullName,Length } | Out-File "$P\opaque_paired_files.txt" -Encoding UTF8
+        } catch { IR-Note 'paired_files' 'partial' 0 $_.Exception.Message }
+    }
+
+
+
+
+
 
     # 3b-5 静默安装命令行（msiexec /qn /norestart，指向临时目录）
     try {
-        Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+        Get-CimInstance Win32_Process -OperationTimeoutSec 15 -ErrorAction SilentlyContinue |
             Where-Object { $_.Name -eq 'msiexec.exe' -and $_.CommandLine -match '/qn|/quiet' -and $_.CommandLine -match '\\Temp\\|\\AppData\\Local\\Temp' } |
             Select-Object ProcessId, ParentProcessId, Name, CommandLine | Format-List | Out-File "$P\silent_msiexec.txt" -Encoding UTF8
         Write-Log "[OK] 静默 MSI 安装排查"
@@ -1306,50 +1928,44 @@ public static class IRDumpNative {
     $RV = "$DIR\5_filesystem\ransomware_vss"
     IR-Run "vss-shadows" "vssadmin.exe list shadows" "$RV\vss_shadows.txt"
     IR-Run "vss-writers" "vssadmin.exe list writers" "$RV\vss_writers.txt"
-    try { $so = Get-Content "$RV\vss_shadows.txt" -ErrorAction SilentlyContinue; if ($so -match "No items") { "[!] No shadow copies" | Out-File "$RV\vss_alert.txt" -Encoding UTF8 } else { $vssCount=([regex]::Matches($so,"shadow copy ID").Count); "Shadow copies: $vssCount" | Out-File "$RV\vss_alert.txt" -Encoding UTF8 } } catch {}
+    try { $vssCount=@(Get-CimInstance Win32_ShadowCopy -OperationTimeoutSec 10 -ErrorAction Stop).Count; "Shadow copies: $vssCount" | Out-File "$RV\vss_alert.txt" -Encoding UTF8 } catch {'[UNKNOWN] VSS count' | Out-File "$RV\vss_alert.txt" -Encoding UTF8}
 
     $ransomExts = @('.phobos','.mallox','.hunters','.beast','.medusalocker','.babyk','.sorry','.lockbit','.lockbit3','.lockbit2','.lbl','.blackcat','.alphv','.abk','.basta','.bstar','.bianlian','.akira','.akr','.clop','.cI0p','.play','.royal','.blacksuit','.exx','.rxx','.8base','.qilin','.medusa','.rhysida','.cuba','.hive','.conti','.revil','.sodin','.sodinokibi','.darkside','.babuk','.maze','.egregor','.nefilim','.avos','.panda','.360','.sky','.sun','.blue','.fox','.locked','.encrypted','.crypted','.cry','.enc','.onion','.LOL!','.devil','.quantum','.black','.zeon','.ako','.makop','.keybtc')
+    
     $userDirs = Get-UserDirs
     if ($SkipFileScan) {
         Write-Log "[SKIP] 勒索扩展名/勒索信文件扫描已跳过 (-SkipFileScan)"
     } else {
         $foundExts = @()
-        $scanRoots = @($userDirs | ForEach-Object { $_.Path })
-        if ($IncludeSystemDirs) {
-            foreach ($sr0 in @("$env:SystemRoot\Temp", $env:ProgramData, $env:ProgramFiles, ${env:ProgramFiles(x86)})) {
-                if ($sr0 -and (Test-Path $sr0)) { $scanRoots += $sr0 }
-            }
-        }
-        $scanRoots = @($scanRoots | Select-Object -Unique)
+        $scanRoots = @(Get-IRTraceRoots -Profiles $userDirs -SystemDirs:$IncludeSystemDirs)
+        IR-Changes $scanRoots "$DIR\5_filesystem"
+        $allNotes = @()
         foreach ($root in $scanRoots) {
-            foreach ($ext in $ransomExts) {
-                $matches = Get-ChildItemDepth -Path $root -Depth $ScanDepth -Filter "*$ext" -File | Select-Object -First 20
-                if ($matches) { $foundExts += [PSCustomObject]@{Root=$root; Ext=$ext; Count=($matches|Measure-Object).Count} }
+            $bins=@{}
+            $notes=0
+            foreach($it in (Get-IRTraceFiles $root $ScanDepth)) {
+                $ext=$it.Extension
+                if ($ext -and $ransomExts -contains $ext) {$bins[$ext]++}
+                if ($notes -lt 200 -and $it.Length -le 100000 -and $it.Name -match '(?i)README.*\.txt$|HOW_TO.*\.txt$|ransom|decrypt|recover|勒索|解密|赎金') {$allNotes+=$it;$notes++}
             }
+            foreach ($ext in $bins.Keys) { $foundExts+=[PSCustomObject]@{Root=$root;Ext=$ext;Count=$bins[$ext]} }
+            if ($notes -eq 200) { IR-Note 'note_candidates' 'truncated' 200 'potentially capped' }
         }
         if ($foundExts.Count -gt 0) { $foundExts | Export-Csv "$RV\encrypted_extensions.csv" -NoTypeInformation -Encoding UTF8; Write-Log "[ALERT] Ransomware extensions: $($foundExts.Count) types" }
 
-        $notePatterns = @('*README*.txt','*DECRYPT*.txt','*RECOVER*.txt','*HOW_TO*.txt','*RANSOM*.txt','*ransom*','*decrypt*','*recover*','*勒索*','*解密*','*赎金*')
-        $allNotes = @()
-        foreach ($pat in $notePatterns) {
-            foreach ($root in $scanRoots) {
-                $n = Get-ChildItemDepth -Path $root -Depth $ScanDepth -Filter $pat -File | Where-Object { $_.Length -le 100000 } | Select-Object -First 20
-                if ($n) { $allNotes += $n }
-            }
-        }
-        if ($allNotes.Count -gt 0) { $allNotes | Sort-Object LastWriteTime -Descending | Export-Csv "$RV\ransom_notes.csv" -NoTypeInformation -Encoding UTF8; Write-Log "[ALERT] Ransom notes: $($allNotes.Count) files" }
+        if ($allNotes.Count -gt 0) { $allNotes | Sort-Object LastWriteTime -Descending | Select-Object FullName,Length,CreationTime,LastWriteTime | Export-Csv "$RV\ransom_notes.csv" -NoTypeInformation -Encoding UTF8; Write-Log "[ALERT] Ransom notes: $($allNotes.Count) files" }
 
         try {
             $rbLines = New-Object System.Collections.ArrayList
-            Get-WmiObject Win32_LogicalDisk -Filter "DriveType=3" -ErrorAction SilentlyContinue | ForEach-Object {
+            Get-IRWmi Win32_LogicalDisk -Filter "DriveType=3" -ErrorAction SilentlyContinue | ForEach-Object {
                 $rb = "$($_.DeviceID)\`$Recycle.Bin"
                 $driveCount = 0
-                if (Test-Path $rb) {
+                if (Test-IRLocalDirectory $rb) {
                     foreach ($d1 in @(Get-ChildItem -LiteralPath $rb -Force -ErrorAction SilentlyContinue)) {
                         if ($driveCount -ge 200) { break }
                         [void]$rbLines.Add($d1.FullName)
                         $driveCount++
-                        if ($d1.PSIsContainer) {
+                        if ($d1.PSIsContainer -and !($d1.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
                             foreach ($d2 in @(Get-ChildItem -LiteralPath $d1.FullName -Force -ErrorAction SilentlyContinue)) {
                                 if ($driveCount -ge 200) { break }
                                 [void]$rbLines.Add("$($d2.FullName)`t$($d2.Length)`t$($d2.LastWriteTime)")
@@ -1375,15 +1991,26 @@ public static class IRDumpNative {
     $S = "$DIR\6_logs"
     IR-Run "systeminfo" "systeminfo.exe" "$S\systeminfo.txt"
     IR-Run "whoami" "whoami.exe /all" "$S\whoami.txt"
-    IR-Run "hotfix" "wmic.exe qfe get HotFixID,Description,InstalledOn /format:list" "$S\hotfix.txt"
+    if (Get-Command wmic.exe -CommandType Application -ErrorAction SilentlyContinue) {
+    try {Get-CimInstance Win32_QuickFixEngineering -OperationTimeoutSec 15 -ErrorAction Stop | Select-Object HotFixID,Description,InstalledOn | Out-File "$S\hotfix.txt" -Encoding UTF8} catch {IR-Note hotfix partial 0 $_.Exception.Message}
+    } else {
+        try {
+            Get-CimInstance Win32_QuickFixEngineering -OperationTimeoutSec 15 -ErrorAction Stop |
+                Format-List HotFixID,Description,InstalledOn | Out-File "$S\hotfix.txt" -Encoding UTF8 -ErrorAction Stop
+        } catch { "[ERROR] $($_.Exception.Message)" | Out-File "$S\hotfix.FAILED.txt" -Encoding UTF8 }
+    }
     Get-ItemProperty "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*" -ErrorAction SilentlyContinue | Select-Object DisplayName, DisplayVersion, Publisher, InstallDate | Export-Csv "$S\software.csv" -NoTypeInformation -Encoding UTF8
 
     if (Test-Path "$env:SystemRoot\Prefetch") { Get-ChildItem "$env:SystemRoot\Prefetch" -Filter "*.pf" | Select-Object Name, Length, LastWriteTime | Export-Csv "$S\prefetch.csv" -NoTypeInformation -Encoding UTF8; Write-Log "[OK] Prefetch: $((Get-ChildItem "$env:SystemRoot\Prefetch" -Filter '*.pf').Count) files" }
 
-    Get-ChildItem Env: | Sort-Object Name | Export-Csv "$S\environment.csv" -NoTypeInformation -Encoding UTF8
-    Write-Log "[OK] Environment variables collected"
+    Get-ChildItem Env: | Sort-Object Name | Select-Object Name | Export-Csv "$S\environment.csv" -NoTypeInformation -Encoding UTF8
+    Write-Log "[OK] Environment variable names only"
     Show-Progress -P 55 -S "[5/9] 系统信息完成"
     Flush-Log
+
+    $systemInventory = @{}
+    Get-ChildItem -LiteralPath $S -Recurse -File -ErrorAction Stop | ForEach-Object { $systemInventory[$_.FullName]=$true }
+    Add-StageResult -ModuleId "5" -Name "System Info" -Dir $S -ExpectOutput
 
     # ===== 7. Logs (before filesystem scan) =====
     Show-Progress -P 58 -S "[7/9] 事件日志..."
@@ -1395,78 +2022,85 @@ public static class IRDumpNative {
         try { wevtutil.exe epl "Microsoft-Windows-Sysmon/Operational" "$L\Sysmon_Operational.evtx" 2>$null; if(Test-Path "$L\Sysmon_Operational.evtx"){Write-Log "[OK] Sysmon log collected"}else{Write-Log "[INFO] Sysmon not installed"} } catch { Write-Log "[INFO] Sysmon collection skipped" }
     }
     if ($DeepForensic) {
-        $extLogs = @("Microsoft-Windows-TaskScheduler/Operational","Microsoft-Windows-WMI-Activity/Operational","Microsoft-Windows-AppLocker/EXE and DLL","Microsoft-Windows-AppLocker/MSI and Script","Microsoft-Windows-AppLocker/Packaged app-Deployment","Microsoft-Windows-AppLocker/Packaged app-Execution","Microsoft-Windows-Defender/Operational","Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operational","OpenSSH/Operational","Microsoft-Windows-CodeIntegrity/Operational","Microsoft-Windows-Sysmon/Operational")
+        $extLogs = @("Microsoft-Windows-TaskScheduler/Operational","Microsoft-Windows-WMI-Activity/Operational","Microsoft-Windows-AppLocker/EXE and DLL","Microsoft-Windows-AppLocker/MSI and Script","Microsoft-Windows-AppLocker/Packaged app-Deployment","Microsoft-Windows-AppLocker/Packaged app-Execution","Microsoft-Windows-Windows Defender/Operational","Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operational","OpenSSH/Operational","Microsoft-Windows-CodeIntegrity/Operational","Microsoft-Windows-Sysmon/Operational")
         foreach ($el in $extLogs) { Export-IREventLog -LogName $el -DestDir "$L\extended" }
-        Write-Log "[OK] Extended event logs exported ($($extLogs.Count) channels)"
+        Write-Log "[INFO] Extended event logs attempted: $($extLogs.Count), see *.FAILED.txt"
     }
      $pflog = "$env:SystemRoot\System32\LogFiles\Firewall\pfirewall.log"; if (Test-Path $pflog) { Copy-Item $pflog "$L\pfirewall.log" -Force; Write-Log "[OK] Firewall log collected" } else { Write-Log "[INFO] Firewall log not enabled" }
  
      if ($RecoverClearedLogs) {
          Show-Progress -P 68 -S "[7/9] 尝试恢复已清空日志..."
-         $recoverDir = Join-Path $L "recovered"
-         New-Item -ItemType Directory -Force -Path $recoverDir | Out-Null
-         $notes = New-Object System.Collections.ArrayList
-         try {
-             $shadows = @(Get-WmiObject Win32_ShadowCopy -ErrorAction Stop)
-             $n = 0
-             foreach ($shadow in $shadows) {
-                 $n++
-                 $root = "\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy$n\Windows\System32\winevt\Logs"
-                 if (Test-Path -LiteralPath $root) {
-                     $dest = Join-Path $recoverDir ("VSS{0:D2}" -f $n)
-                     New-Item -ItemType Directory -Force -Path $dest | Out-Null
-                     Copy-Item (Join-Path $root "*.evtx") $dest -Force -ErrorAction SilentlyContinue
-                     [void]$notes.Add("VSS $n copied")
-                 }
-             }
-             if ($shadows.Count -eq 0) { [void]$notes.Add("No volume shadow copies") }
-         } catch { [void]$notes.Add("VSS query failed: $($_.Exception.Message)") }
-         try {
-             $signature = [Text.Encoding]::ASCII.GetBytes("ElfFile")
-             $stream = [IO.File]::Open("\\.\$env:SystemDrive", [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
-             try {
-                 $buffer = New-Object byte[] 1048576
-                 $found = 0
-                 while (($read = $stream.Read($buffer, 0, $buffer.Length)) -gt 0 -and $found -lt 20) {
-                     for ($i = 0; $i -le $read - 7; $i++) {
-                         $match = $true
-                         for ($j = 0; $j -lt 7; $j++) { if ($buffer[$i + $j] -ne $signature[$j]) { $match = $false; break } }
-                         if ($match) {
-                             $found++
-                             $length = [Math]::Min(1048576, $read - $i)
-                             $chunk = New-Object byte[] $length
-                             [Array]::Copy($buffer, $i, $chunk, 0, $length)
-                             [IO.File]::WriteAllBytes((Join-Path $recoverDir ("carved_{0:D3}.evtx" -f $found)), $chunk)
-                             if ($found -ge 20) { break }
-                         }
-                     }
-                 }
-                 [void]$notes.Add("Raw scan signatures found: $found")
-             } finally { $stream.Close() }
-         } catch { [void]$notes.Add("Raw scan failed: $($_.Exception.Message)") }
-         $notes | Out-File (Join-Path $recoverDir "recovery_notes.txt") -Encoding UTF8
-         Write-Log "[OK] Cleared-log recovery attempted"
+         IR-VssLogs "$L\recovered"
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
      }
+    Show-Progress -P 69 -S "[7/9] 关联已导出的历史事件..."
+    try { IR-History $L } catch { IR-Note 'history' 'partial' 0 $_.Exception.Message }
 
     # --- security key events ---
     try {
         if (-not (Get-Command Get-WinEvent -ErrorAction SilentlyContinue)) {
             throw "Get-WinEvent not available"
         }
-         $secIds = @(4624,4625,4672,4688,4698,4720,4726,1102)
+         $secIds = @(4624,4625,4672,4688,4689,4698,4720,4726,1102)
          $secRows = New-Object System.Collections.ArrayList
+         $secFailures = @()
          foreach ($secId in $secIds) {
-             $secEvents = @(Get-WinEvent -FilterHashtable @{LogName='Security'; Id=$secId} -MaxEvents 300 -ErrorAction SilentlyContinue)
+             $secEvents = @(Get-WinEvent -FilterHashtable @{LogName='Security'; Id=$secId} -MaxEvents 300 -ErrorAction SilentlyContinue -ErrorVariable secReadErrors)
+             foreach ($issue in $secReadErrors) {
+                 if ($issue.FullyQualifiedErrorId -notlike "NoMatchingEventsFound*") {
+                     $secFailures += "Event $secId - $($issue.FullyQualifiedErrorId)"
+                 }
+             }
              foreach ($ev in $secEvents) {
                  $msg = ""
                  try { $msg = [string]$ev.Message } catch { $msg = "" }
                  $msg = ($msg -replace "`r|`n", " ")
                  if ($msg.Length -gt 500) { $msg = $msg.Substring(0, 500) }
-                 [void]$secRows.Add([PSCustomObject]@{TimeCreated=$ev.TimeCreated; Id=[int]$ev.Id; RecordId=$ev.RecordId; Message=$msg})
+                 $fields = @{}
+                 try {
+                     $doc = [xml]$ev.ToXml()
+                     foreach ($node in $doc.Event.EventData.Data) {
+                         if ($node.Name -in @("NewProcessId","ProcessId","NewProcessName","ProcessName","TargetLogonId","SubjectLogonId")) {
+                             $fields[[string]$node.Name] = [string]$node.InnerText
+                         }
+                     }
+                 } catch { Write-Log "[WARN] No structured fields for record $($ev.RecordId)" }
+                 [void]$secRows.Add([PSCustomObject]@{
+                     TimeCreated=$ev.TimeCreated; Id=[int]$ev.Id; RecordId=$ev.RecordId; Message=$msg
+                     TimeCreatedUtc=if($ev.TimeCreated){$ev.TimeCreated.ToUniversalTime().ToString("o")}else{""}
+                     Channel=$ev.LogName; Computer=$ev.MachineName
+                     ProcessId=if($ev.Id -eq 4688){$fields.NewProcessId}else{$fields.ProcessId}
+                     ParentProcessId=if($ev.Id -eq 4688){$fields.ProcessId}else{""}
+                     Image=if($ev.Id -eq 4688){$fields.NewProcessName}else{$fields.ProcessName}
+                     LogonId=if($ev.Id -in @(4624,4625)){$fields.TargetLogonId}else{$fields.SubjectLogonId}
+                 })
              }
          }
-        $secRows | Export-Csv "$L\security_key_events.csv" -NoTypeInformation -Encoding UTF8
-        Write-Log "[OK] security_key_events: $(@($secRows).Count)"
+        $secRows | Export-Csv "$L\security_key_events.csv" -NoTypeInformation -Encoding UTF8 -ErrorAction Stop
+        if ($secFailures.Count -gt 0) {
+            $secFailures | Out-File "$L\security_key_events.FAILED.txt" -Encoding UTF8
+            Write-Log "[WARN] security_key_events: $($secRows.Count) rows, $($secFailures.Count) read errors"
+        } else {
+            Write-Log "[OK] security_key_events: $($secRows.Count)"
+        }
     } catch {
         "[ERROR] security_key_events: $($_.Exception.Message)" | Out-File "$L\security_key_events.FAILED.txt" -Encoding UTF8
         Write-Log "[FAIL] security_key_events - $($_.Exception.Message)"
@@ -1509,12 +2143,11 @@ public static class IRDumpNative {
     $histFound = $false
     foreach ($ud in @(Get-UserDirs)) {
         $histPaths = @(
-            (Join-Path $ud.Path "Documents\WindowsPowerShell\PSReadLine\ConsoleHost_history.txt"),
             (Join-Path $ud.Path "AppData\Roaming\Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt")
         )
         foreach ($hp in $histPaths) {
             [void]$histLines.Add("===== $($ud.Name) $hp =====")
-            if (Test-Path -LiteralPath $hp) {
+            if ((Test-IRLocalDirectory ([IO.Path]::GetDirectoryName($hp))) -and [IO.File]::Exists($hp) -and !([IO.File]::GetAttributes($hp) -band [IO.FileAttributes]::ReparsePoint)) {
                 $histFound = $true
                 try {
                     $tail = @(Get-Content -LiteralPath $hp -Tail 200 -ErrorAction Stop)
@@ -1568,7 +2201,6 @@ public static class IRDumpNative {
     Show-Progress -P 64 -S "[7/9] 日志完成"
     Flush-Log
 
-    Add-StageResult -ModuleId "5" -Name "System Info" -Dir $S -ExpectOutput
     Add-StageResult -ModuleId "7" -Name "Event Logs" -Dir $L -ExpectOutput
 
     # ===== 6. Filesystem =====
@@ -1577,23 +2209,17 @@ public static class IRDumpNative {
     if ($SkipFileScan) {
         Write-Log "[SKIP] 文件系统深度扫描已跳过 (-SkipFileScan)"
     } else {
-        $scanRoots = @($userDirs | ForEach-Object { $_.Path })
-        if ($IncludeSystemDirs) {
-            foreach ($sr0 in @("$env:SystemRoot\Temp", $env:ProgramData, $env:ProgramFiles, ${env:ProgramFiles(x86)})) {
-                if ($sr0 -and (Test-Path $sr0)) { $scanRoots += $sr0 }
-            }
-        }
-        $scanRoots = @($scanRoots | Select-Object -Unique)
+        $scanRoots = @(Get-IRTraceRoots -Profiles $userDirs -SystemDirs:$IncludeSystemDirs)
 
         $interestingExts = @('.exe','.dll','.sys','.ps1','.psm1','.vbs','.vbe','.js','.jse','.hta','.bat','.cmd','.scr','.msi')
         $interesting = New-Object System.Collections.ArrayList
         foreach ($root in $scanRoots) {
             $rootCount = 0
-            $rootItems = @(Get-ChildItemDepth -Path $root -Depth $ScanDepth -File | Where-Object {
+            $rootItems = @(Get-IRTraceFiles $root $ScanDepth | Where-Object {
                 $interestingExts -contains $_.Extension.ToLower()
             })
             foreach ($it in $rootItems) {
-                if ($rootCount -ge 2000) { Write-Log "[TRUNC] interesting files capped at 2000 under $root"; break }
+                if ($rootCount -ge 2000) { IR-Note "interesting_files" "truncated" 2000 "root limit"; Write-Log "[TRUNC] interesting files capped at 2000 under $root"; break }
                 [void]$interesting.Add($it)
                 $rootCount++
             }
@@ -1613,7 +2239,8 @@ public static class IRDumpNative {
         }
         $threatResults = @()
         foreach ($root in $scanRoots) {
-            $rootFiles = @($interesting | Where-Object { $_.FullName -like "$root*" })
+            $prefix = $root.TrimEnd('\') + '\'
+            $rootFiles = @(Get-IRTraceFiles $root $ScanDepth)
             foreach ($cat in @($threatCats.Keys)) {
                 $exts = @($threatCats[$cat])
                 if ($exts.Count -eq 0) { continue }
@@ -1630,24 +2257,33 @@ public static class IRDumpNative {
             Write-Log "[THREAT] Threat file categories: $($threatResults.Count) types, $(($threatResults|Measure-Object Count -Sum).Sum) files"
         }
 
-        if (Test-Path "$env:USERPROFILE\Downloads") {
-            Get-ChildItemDepth -Path "$env:USERPROFILE\Downloads" -Depth $ScanDepth | Where-Object { -not $_.PSIsContainer } | Sort-Object LastWriteTime -Descending | Select-Object FullName, Length, LastWriteTime | Export-Csv "$F\downloads.csv" -NoTypeInformation -Encoding UTF8
+        # Only enumerate Recent shortcuts here. Never dereference their targets.
+        $recent = [Environment]::GetFolderPath([Environment+SpecialFolder]::Recent)
+        if (Test-IRLocalDirectory $recent) {
+            Get-ChildItem -LiteralPath $recent -File -Filter '*.lnk' -ErrorAction SilentlyContinue |
+                Select-Object Name,Length,LastWriteTime | Export-Csv "$F\recent_files.csv" -NoTypeInformation -Encoding UTF8
         }
-        if (Test-Path "$env:USERPROFILE\Recent") {
-            Get-ChildItem "$env:USERPROFILE\Recent" -ErrorAction SilentlyContinue | Select-Object Name, Length, LastWriteTime | Export-Csv "$F\recent_files.csv" -NoTypeInformation -Encoding UTF8
-        }
+        Write-Log "[SCOPE] Temp and startup traces; optional system directories=$IncludeSystemDirs. No drive/profile/download inventory."
     }
     Show-Progress -P 72 -S "[6/9] 文件系统完成"
     Flush-Log
 
-    Add-StageResult -ModuleId "6" -Name "Filesystem" -Dir $F -ExpectOutput
+    if (!$SkipFileScan) {
+        if ($script:skippedTraceFolders) {
+            "[WARN] Unreadable trace directories (attempts): $script:skippedTraceFolders" | Out-File "$F\trace_scan.FAILED.txt" -Encoding UTF8
+        }
+        Add-StageResult -ModuleId "6" -Name "Filesystem" -Dir $F -ExpectOutput
+    }
 
     # ===== 8. Web =====
     Show-Progress -P 73 -S "[8/9] Web信息..."
     $W = "$DIR\7_web"
     if (Test-Path "$env:SystemRoot\System32\inetsrv\config\applicationHost.config") { Copy-Item "$env:SystemRoot\System32\inetsrv\config\applicationHost.config" "$W\" -Force -ErrorAction SilentlyContinue }
-    IR-Run "iis-sites" "%windir%\system32\inetsrv\appcmd.exe list site" "$W\iis_sites.txt"
-    $w3svc = "$env:SystemRoot\System32\LogFiles\W3SVC"; if (Test-Path $w3svc) { Get-ChildItem "$w3svc\*" -Directory -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item "$($_.FullName)\*.log" "$W" -Force -ErrorAction SilentlyContinue; if(Test-Path "$W\*.log"){Write-Log "[OK] IIS logs: $($_.FullName).log"}} } else { Write-Log "[INFO] IIS W3SVC logs not found" }
+    $iisConfig=Join-Path ([Environment]::SystemDirectory) 'inetsrv\config\applicationHost.config'
+    if (Test-Path -LiteralPath $iisConfig) {IR-Run 'iis-sites' '%windir%\system32\inetsrv\appcmd.exe list site' "$W\iis_sites.txt"}
+    else {'[SKIP] IIS configuration unavailable' | Out-File "$W\iis_sites.txt" -Encoding UTF8}
+    IR-Sites $iisConfig $W
+
     Show-Progress -P 76 -S "[8/9] Web完成"
     Flush-Log
 
@@ -1684,26 +2320,29 @@ public static class IRDumpNative {
     )
 
     $usersPath = Join-Path $systemDrive "Users"
-    $userDirs = Get-ChildItem $usersPath -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch "^(Public|Default|All Users)" -and $_.Name -notlike ".*" }
+    $userDirs = @()
+    if (Test-IRLocalDirectory $usersPath) {
+        $userDirs = Get-ChildItem -LiteralPath $usersPath -Directory -ErrorAction SilentlyContinue | Where-Object { !($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $_.Name -notmatch "^(Public|Default|All Users)" -and $_.Name -notlike ".*" }
+    }
 
     foreach ($userDir in $userDirs) {
         $userName = $userDir.Name
         foreach ($bp in $browserPaths) {
             $appData = if ($bp.SubDir -eq "Local") { Join-Path $userDir.FullName "AppData\Local" } else { Join-Path $userDir.FullName "AppData\Roaming" }
             $basePath = Join-Path $appData $bp.Path
-            if (-not (Test-Path $basePath)) { continue }
+            if (-not (Test-IRLocalDirectory $basePath)) { continue }
 
             if ($bp.Name -eq "Firefox") {
-                $profiles = Get-ChildItem $basePath -Directory -ErrorAction SilentlyContinue
+                $profiles = Get-ChildItem -LiteralPath $basePath -Directory -ErrorAction SilentlyContinue | Where-Object { !($_.Attributes -band [IO.FileAttributes]::ReparsePoint) }
                 foreach ($prof in $profiles) {
                     $dbPath = Join-Path $prof.FullName $bp.DB
-                    if (Test-Path $dbPath) {
+                    if (Test-Path -LiteralPath $dbPath) {
                         $dest = "$BA\${userName}_Firefox_$($prof.Name)_places.sqlite"
                         $browserSummary += (Copy-BrowserDbSet -DbPath $dbPath -DestBase $dest -Label "$userName Firefox($($prof.Name)) places.sqlite")
                     }
                 }
             } else {
-                $profiles = Get-ChildItem $basePath -Directory -ErrorAction SilentlyContinue | Where-Object { Test-Path (Join-Path $_.FullName $bp.DB) }
+                $profiles = Get-ChildItem -LiteralPath $basePath -Directory -ErrorAction SilentlyContinue | Where-Object { !($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } | Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName $bp.DB) }
                 foreach ($prof in $profiles) {
                     $dbPath = Join-Path $prof.FullName $bp.DB
                     $dest = "$BA\${userName}_$($bp.Name)_$($prof.Name)_history.db"
@@ -1721,17 +2360,16 @@ public static class IRDumpNative {
             foreach ($bp in $browserPaths) {
                 $appData = if ($bp.SubDir -eq "Local") { Join-Path $userDir.FullName "AppData\Local" } else { Join-Path $userDir.FullName "AppData\Roaming" }
                 $basePath = Join-Path $appData $bp.Path
-                if (-not (Test-Path $basePath)) { continue }
+                if (-not (Test-IRLocalDirectory $basePath)) { continue }
                 if ($bp.Name -eq "Firefox") {
-                    $profiles = Get-ChildItem $basePath -Directory -ErrorAction SilentlyContinue
+                    $profiles = Get-ChildItem -LiteralPath $basePath -Directory -ErrorAction SilentlyContinue | Where-Object { !($_.Attributes -band [IO.FileAttributes]::ReparsePoint) }
                     foreach ($prof in $profiles) {
                         $deepDest = Join-Path $deepBA "${userName}_Firefox_$($prof.Name)"
                         New-Item -ItemType Directory -Force -Path $deepDest | Out-Null
-                        $ffFiles = @("cookies.sqlite","permissions.sqlite","formhistory.sqlite","logins.json","key4.db")
+                        $ffFiles = @("permissions.sqlite")
                         foreach ($ff in $ffFiles) {
-                            if (-not $IncludeSensitive -and $ff -in @("logins.json","key4.db")) { continue }
                             $src = Join-Path $prof.FullName $ff
-                            if (Test-Path $src) {
+                            if (Test-Path -LiteralPath $src) {
                                 $ffDest = Join-Path $deepDest $ff
                                 if ($ff -like "*.sqlite") {
                                     $browserSummary += (Copy-BrowserDbSet -DbPath $src -DestBase $ffDest -Label "$userName Firefox($($prof.Name)) $ff")
@@ -1742,18 +2380,17 @@ public static class IRDumpNative {
                         }
                     }
                  } else {
-                     $profiles = @(Get-ChildItem $basePath -Directory -ErrorAction SilentlyContinue | Where-Object { Test-Path (Join-Path $_.FullName $bp.DB) })
+                     $profiles = @(Get-ChildItem -LiteralPath $basePath -Directory -ErrorAction SilentlyContinue | Where-Object { !($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } | Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName $bp.DB) })
                      foreach ($prof in $profiles) {
                          $deepDest = Join-Path $deepBA "${userName}_$($bp.Name)_$($prof.Name)"
-                         $chromiumFiles = @("Downloads","Bookmarks","Top Sites","Favicons","Login Data","Cookies","Web Data")
+                         $chromiumFiles = @("Downloads","Bookmarks","Top Sites","Favicons")
                          $copied = $false
                          foreach ($cf in $chromiumFiles) {
-                             if (-not $IncludeSensitive -and $cf -in @("Login Data","Cookies","Web Data")) { continue }
                              $src = Join-Path $prof.FullName $cf
                              if (Test-Path -LiteralPath $src -PathType Leaf) {
                                  if (-not $copied) { New-Item -ItemType Directory -Force -Path $deepDest | Out-Null; $copied = $true }
                                  $cfDest = Join-Path $deepDest $cf
-                                 if ($cf -in @("Login Data","Cookies","Web Data","Downloads")) {
+                                 if ($cf -eq "Downloads") {
                                      $browserSummary += (Copy-BrowserDbSet -DbPath $src -DestBase $cfDest -Label "$userName $($bp.Name)($($prof.Name)) $cf")
                                  } else {
                                      $browserSummary += (Copy-BrowserArtifact -Source $src -Dest $cfDest -Label "$userName $($bp.Name)($($prof.Name)) $cf")
@@ -1781,17 +2418,7 @@ public static class IRDumpNative {
         $hiveDir = Join-Path $O "hives"
         New-Item -ItemType Directory -Force -Path $hiveDir | Out-Null
 
-        if ($IncludeSensitive) {
-            @(@{Name="SAM";Src="HKLM\SAM";File="SAM"},@{Name="SYSTEM";Src="HKLM\SYSTEM";File="SYSTEM"},@{Name="SECURITY";Src="HKLM\SECURITY";File="SECURITY"},@{Name="SOFTWARE";Src="HKLM\SOFTWARE";File="SOFTWARE"}) | ForEach-Object {
-                $dh = Join-Path $hiveDir "$($_.File).hive"
-                reg.exe save $_.Src $dh /y 2>$null | Out-Null
-                if (Test-Path $dh) { Write-Log "[OK] Hive saved: $($_.File)" }
-                else { "reg save failed (permission or hive in use)" | Out-File "$dh.FAILED.txt" -Encoding UTF8; Write-Log "[FAIL] Hive save: $($_.File)" }
-            }
-        } else {
-            "[SKIP] SAM/SYSTEM/SECURITY/SOFTWARE hive 未采集，需加 -IncludeSensitive" | Out-File (Join-Path $hiveDir "hives_skipped.txt") -Encoding UTF8
-            Write-Log "[INFO] Sensitive hives skipped (add -IncludeSensitive to collect)"
-        }
+        "[SKIP] 本地测试版未包含敏感配置单元导出。" | Out-File (Join-Path $hiveDir "hives_skipped.txt") -Encoding UTF8
 
         $amcache = "$env:SystemRoot\AppCompat\Programs\Amcache.hve"
         if (Test-Path $amcache) {
@@ -1825,9 +2452,9 @@ public static class IRDumpNative {
 
         foreach ($user in (Get-UserDirs)) {
             $jd = Join-Path $user.AppDataRoaming "Microsoft\Windows\Recent\AutomaticDestinations"
-            if (Test-Path $jd) {
-                Get-ChildItem $jd -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 200 | ForEach-Object {
-                    Copy-Item $_.FullName (Join-Path $O ("jumplist_{0}_{1}" -f $user.Name, $_.Name)) -Force -ErrorAction SilentlyContinue
+            if (Test-IRLocalDirectory $jd) {
+                Get-ChildItem -LiteralPath $jd -File -Filter "*.automaticDestinations-ms" -ErrorAction SilentlyContinue | Where-Object { !($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } | Sort-Object LastWriteTime -Descending | Select-Object -First 200 | ForEach-Object {
+                    Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $O ("jumplist_{0}_{1}" -f $user.Name, $_.Name)) -Force -ErrorAction SilentlyContinue
                 }
                 Write-Log "[OK] Jump lists: $($user.Name)"
             }
@@ -1845,15 +2472,6 @@ public static class IRDumpNative {
             Copy-LockedEseFile -Source $sru -Dest (Join-Path $O "SRUDB.dat") -Label "SRUDB.dat"
         }
 
-        @(
-            "LSASS 内存转储说明"
-            "本脚本默认不执行 LSASS 转储，避免触发 Defender/EDR 告警并规避凭据泄露风险。"
-            "如需转储，请在现场手动执行以下任一方式（管理员权限）："
-            "  1. procdump64.exe -ma lsass.exe lsass.dmp"
-            "  2. 任务管理器 -> lsass.exe -> 创建转储文件"
-            "转储后请立即设置访问控制并仅在隔离环境分析。"
-        ) | Out-File (Join-Path $O "lsass_dump_instructions.txt") -Encoding UTF8
-
         Add-StageResult -ModuleId "8.55" -Name "Deep Forensic" -Dir $O -ExpectOutput
          $deepCount = @(Get-ChildItem $O -Recurse -File -ErrorAction SilentlyContinue).Count
          Write-Log "[OK] Deep forensic artifacts: $deepCount files"
@@ -1863,20 +2481,22 @@ public static class IRDumpNative {
     # ===== 8.6. Targeted collection (v5.3, optional) =====
     if ($Target) {
         Show-Progress -P 82 -S "[8.5/9] 定向采集: $Target..."
-        $targetsDir = Join-Path $PSScriptRoot "targets"
-        if (-not (Test-Path $targetsDir)) {
-            $altTargets = Join-Path (Split-Path $PSScriptRoot -Parent) "config\targets"
-            if (Test-Path $altTargets) { $targetsDir = $altTargets }
-        }
-        Invoke-TargetedCollection -TargetName $Target -OutRoot $DIR -TargetsDir $targetsDir
+        Invoke-TargetedCollection -TargetName $Target -OutRoot $DIR
         Flush-Log
     }
 
     # ===== 9. Finalize =====
+    Complete-OptionalChecks -Checks $checks -Root ([Environment]::SystemDirectory) -Dest $DIR
+    if ($CheckFileMetadata) {
+        $metaFile=Get-Item -LiteralPath "$DIR\sensitive_file_metadata.csv" -ErrorAction SilentlyContinue
+        $state=if ($checks.metadata.status -in "empty","partial") {"partial"} else {$checks.metadata.status}
+        $reason=if ($state -eq "ok") {""} else {"File metadata: $($checks.metadata.status)"}
+        Add-ModuleStatus -ModuleId "metadata" -Name "Config metadata" -Status $state -Error $reason -FileCount ([int][bool]$metaFile) -TotalBytes ([long]$metaFile.Length)
+    }
     # TEMP_MEI after comparison
     Show-Progress -P 84 -S "[9/9] TEMP_MEI 对比..."
     $TEMP_AFTER = Join-Path $DIR "temp_mei_after.csv"
-    $afterMei = Get-ChildItem "$env:TEMP\_MEI*" -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+    $afterMei = Get-ChildItem -LiteralPath $env:TEMP -Filter "_MEI*" -Directory -ErrorAction SilentlyContinue | Where-Object { !($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } | ForEach-Object {
         [PSCustomObject]@{ FullName = $_.FullName; LastWrite = $_.LastWriteTime; Created = $_.CreationTime }
     }
     $afterMei | Export-Csv $TEMP_AFTER -NoTypeInformation -Encoding UTF8
@@ -1894,11 +2514,14 @@ public static class IRDumpNative {
 
     Show-Progress -P 86 -S "[9/9] 计算元数据..."
     $ips = try { (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop | Where-Object { $_.InterfaceAlias -notmatch 'Loopback' }).IPAddress -join ', ' } catch {
-        try { (Get-WmiObject Win32_NetworkAdapterConfiguration -Filter "IPEnabled=True" -ErrorAction Stop | Where-Object { $_.IPAddress -and $_.IPAddress -notmatch '^127\.' }).IPAddress -join ', ' } catch { "" }
+        try { (Get-IRWmi Win32_NetworkAdapterConfiguration -Filter "IPEnabled=True" -ErrorAction Stop | Where-Object { $_.IPAddress -and $_.IPAddress -notmatch '^127\.' }).IPAddress -join ', ' } catch { "" }
     }
-    $os = try { (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).Caption } catch { "Unknown" }
-    $allFiles = Get-ChildItem $DIR -Recurse -File -ErrorAction SilentlyContinue
-    $fileCount = @($allFiles).Count
+    $os = try { (Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 15 -ErrorAction Stop).Caption } catch { "Unknown" }
+    foreach ($marker in Get-ChildItem -LiteralPath $DIR -Recurse -File -Filter '*.SKIPPED.txt') {IR-Note $marker.Name 'skipped' 0 'see source marker'}
+    IR-WriteStatus $DIR
+    $allFiles = @(Get-ChildItem -LiteralPath $DIR -Recurse -Force -File -ErrorAction Stop)
+    $fileCount = $allFiles.Count+3
+
     $totalBytes = ($allFiles | Measure-Object -Property Length -Sum).Sum
     $rawSize = if ($totalBytes) { "{0:N1} MB" -f ($totalBytes / 1MB) } else { "0 B" }
 
@@ -1909,89 +2532,109 @@ Host: $HOSTNAME
 IP(s): $ips
 OS: $os
 Time: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
-Script version: IR_Collect 5.4.0
+Script version: IR_Collect 5.4.0.5
 Mode: $(if($DeepForensic){'deep'}else{'quick'})
 ScanDepth: $ScanDepth
 SkipFileScan: $SkipFileScan
-IncludeSensitive: $IncludeSensitive
+IncludeSensitive: False
+CheckFileMetadata: $CheckFileMetadata
+CheckMemoryRegions: $CheckMemoryRegions
 File count: $fileCount
-Total size: $rawSize
+Evidence size before final manifests: $rawSize
 Signatures: total $stTotal, valid $stValid, unsigned $stUnsigned
 Process anomalies: $($ar.Count)
 "@ | Out-File "$DIR\IR_metadata.txt" -Encoding UTF8
 
     Show-Progress -P 88 -S "[9/9] 文件清单..."
-    Get-ChildItem $DIR -Recurse -File -ErrorAction SilentlyContinue | Select-Object FullName, Length, LastWriteTime | Export-Csv "$DIR\file_manifest.csv" -NoTypeInformation -Encoding UTF8
+
 
     Show-Progress -P 90 -S "[9/9] 采集清单..."
     $mfest = @{
         schema="ir-collection-manifest-v1"
         hostname=$HOSTNAME
-        collection_time=(Get-Date -Format "yyyy-MM-ddTHH:mm:ssZ")
-        script_version="5.4.0"
+        collection_start=$captureStartedUtc
+        netstat_observed_utc=$netObservedUtc
+        process_observed_utc=$procObservedUtc
+        collection_time=[DateTime]::UtcNow.ToString("o")
+        time_basis="utc"
+        script_version="5.4.0-local.5"
         mode=$(if($DeepForensic){"deep"}else{"quick"})
         deep_forensic=$([bool]$DeepForensic)
-        include_sensitive=$([bool]$IncludeSensitive)
+        include_sensitive=$false
+        check_file_metadata=$([bool]$CheckFileMetadata)
+        check_memory_regions=$([bool]$CheckMemoryRegions)
+        file_metadata_result=$checks.metadata
+        memory_regions_result=$checks.regions
         skip_file_scan=$([bool]$SkipFileScan)
+        trace_scope="temp_startup_and_selected_system_dirs"
+        skipped_directory_attempts=$script:skippedTraceFolders
         include_system_dirs=$([bool]$IncludeSystemDirs)
         scan_depth=$ScanDepth
+        file_count=$fileCount; file_manifest_excludes="file_manifest.csv"; source_status="source_status.csv"; coverage_partial=(IR-HasGaps)
         total_modules=$moduleStatus.Count
-        modules_ok=($moduleStatus | Where-Object {$_.status -eq "ok"}).Count
-        modules_partial=($moduleStatus | Where-Object {$_.status -eq "partial"}).Count
-        modules_failed=($moduleStatus | Where-Object {$_.status -eq "failed"}).Count
+        modules_ok=@($moduleStatus | Where-Object {$_.status -eq "ok"}).Count
+        modules_partial=@($moduleStatus | Where-Object {$_.status -eq "partial"}).Count
+        modules_failed=@($moduleStatus | Where-Object {$_.status -eq "failed"}).Count
         errors=@($moduleStatus | Where-Object {$_.error -ne ""} | ForEach-Object {"$($_.module_id) $($_.name): $($_.error)"})
         modules=@($moduleStatus)
         zip_sha256_expected=""
     } | ConvertTo-Json -Depth 3
-    $mfest | Out-File "$DIR\collection_manifest.json" -Encoding UTF8
+    $mfest | Out-File "$DIR\collection_manifest.json" -Encoding UTF8 -ErrorAction Stop
     Write-Log "[OK] Collection manifest"
 
-    # --- Compression ---
-    Show-Progress -P 94 -S "[9/9] 压缩中..."
-    Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
-    try {
-        if (Test-Path $ZIP) { Remove-Item $ZIP -Force -ErrorAction Stop }
-        [System.IO.Compression.ZipFile]::CreateFromDirectory($DIR, $ZIP, [System.IO.Compression.CompressionLevel]::Optimal, $false)
-        Write-Log "[OK] Compression done: $ZIP"
-        $zipHash = (Get-FileHash $ZIP -Algorithm SHA256 -ErrorAction Stop).Hash
-        $zipLeaf = [System.IO.Path]::GetFileName($ZIP)
-        $shaSidecar = "$ZIP.sha256"
-        try {
-            "$zipHash  $zipLeaf" | Out-File $shaSidecar -Encoding ASCII
-            Write-Log "[OK] ZIP SHA256 sidecar: $shaSidecar"
-        } catch {
-            Write-Log "[WARN] ZIP SHA256 sidecar write failed: $($_.Exception.Message)"
-        }
-        $zipSize = if (Test-Path $ZIP) { "{0:N1} MB" -f ((Get-Item $ZIP).Length / 1MB) } else { "Compression failed" }
-        $zipFileCount = 0
-        $zipReader = $null
-        try {
-            $zipReader = [System.IO.Compression.ZipFile]::OpenRead($ZIP)
-            $zipFileCount = $zipReader.Entries.Count
-        } catch { $zipFileCount = -1 }
-        finally {
-            if ($zipReader) { $zipReader.Dispose(); $zipReader = $null }
-        }
-        if ($zipFileCount -gt 0) { Write-Log "[OK] ZIP contains $zipFileCount files" }
-        else { Write-Log "[WARN] ZIP may be corrupted or empty" }
-    } catch {
-        Write-Log "[ERROR] Compression failed: $($_.Exception.Message)"
-        $zipHash = "Failed"
-        $zipSize = "Failed"
-    }
-
-    Write-Log "[=== Collection finished $(Get-Date -Format $fmt) ===]"
-    Write-Log "ZIP: $ZIP | SHA256: $zipHash"
+    # 归档前冻结包内日志。验证失败不会清理现场目录。
     Flush-Log
-
-    Show-Progress -P 100 -S "收集完成！"
+    $LOG = "$ZIP.status.log"
+    $list=@(Get-ChildItem -LiteralPath $DIR -File -Recurse -Force -ErrorAction Stop)
+    if (($list.Count+1) -ne $fileCount) {throw 'Evidence count changed before packaging'}
+    $list | Select-Object FullName,Length,LastWriteTime,@{N='RelativePath';E={$_.FullName.Substring($DIR.Length+1)}},@{N='SHA256';E={(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256 -ErrorAction Stop).Hash}} | Export-Csv "$DIR\file_manifest.csv" -NoTypeInformation -Encoding UTF8 -ErrorAction Stop
+    Show-Progress -P 94 -S "[9/9] 回读校验..."
+    Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
+    if ((Test-Path -LiteralPath $ZIP) -or (Test-Path -LiteralPath "$ZIP.sha256") -or (Test-Path -LiteralPath "$ZIP.partial")) { throw "Output already exists" }
+    $expected = @{}
+    $files = @(Get-ChildItem -LiteralPath $DIR -File -Recurse -Force -ErrorAction Stop)
+    foreach ($f in $files) {
+        $key = $f.FullName.Substring($DIR.Length+1).Replace('\','/')
+        if ($expected.ContainsKey($key)) {throw "Duplicate output path: $key"}
+        $expected[$key] = @{size=$f.Length; digest=(Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256 -ErrorAction Stop).Hash}
+    }
+    if ($expected.Count -eq 0) {throw "Empty collection"}
+    $tempZip = "$ZIP.partial"
+    [System.IO.Compression.ZipFile]::CreateFromDirectory($DIR, $tempZip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+    $reader = [System.IO.Compression.ZipFile]::OpenRead($tempZip)
+    $zipFileCount = 0
+    try {
+        foreach ($entry in $reader.Entries) {
+            if (-not $entry.Name) {continue}
+            $key = $entry.FullName.Replace('\','/')
+            if (-not $expected.ContainsKey($key) -or $expected[$key].size -ne $entry.Length) {throw "ZIP inventory mismatch: $key"}
+            $stream = $entry.Open()
+            $hasher = [System.Security.Cryptography.SHA256]::Create()
+            try { $actual = [BitConverter]::ToString($hasher.ComputeHash($stream)).Replace('-','') }
+            finally { $hasher.Dispose(); $stream.Dispose() }
+            if ($expected[$key].digest -ne $actual) {throw "ZIP digest mismatch: $key"}
+            $expected.Remove($key)
+            $zipFileCount++
+        }
+        if ($expected.Count -ne 0) {throw "Missing archive entries"}
+    } finally { $reader.Dispose() }
+    $zipHash = (Get-FileHash -LiteralPath $tempZip -Algorithm SHA256 -ErrorAction Stop).Hash
+    "$zipHash  $([IO.Path]::GetFileName($ZIP))" | Out-File "$ZIP.sha256" -Encoding ASCII -NoClobber -ErrorAction Stop
+    Move-Item -LiteralPath $tempZip -Destination $ZIP -ErrorAction Stop
+    $zipSize = "{0:N1} MB" -f ((Get-Item -LiteralPath $ZIP).Length / 1MB)
+    Write-Log "[OK] archive verified: $ZIP | SHA256 $zipHash"
+    Flush-Log
+    $incomplete = (IR-HasGaps) -or ($checks.regions.status -in "failed","partial") -or (@($moduleStatus | Where-Object { $_.status -ne "ok" }).Count -gt 0) -or
+                  (@($files | Where-Object { $_.Name -like "*.FAILED.txt" }).Count -gt 0)
+    $completion = if ($incomplete) { "归档已校验，部分模块需复核" } else { "IR取证收集完成！" }
+    Show-Progress -P 100 -S $completion
     Start-Sleep -Milliseconds 200
     Close-Progress
 
     # ---------- Completion popup ----------
     if ($hasUI) {
         $rf = New-Object System.Windows.Forms.Form
-        $rf.Text = "IR取证收集完成"
+        $rf.Text = $completion
         $rf.Size = New-Object System.Drawing.Size(500, 290)
         $rf.StartPosition = "CenterScreen"
         $rf.FormBorderStyle = "FixedDialog"
@@ -2001,8 +2644,8 @@ Process anomalies: $($ar.Count)
         $tl = New-Object System.Windows.Forms.Label
         $tl.Location = New-Object System.Drawing.Point(20, 15)
         $tl.Size = New-Object System.Drawing.Size(450, 30)
-        $tl.Text = "IR取证收集完成！"
-        $tl.ForeColor = [System.Drawing.Color]::FromArgb(100,255,100)
+        $tl.Text = $completion
+        $tl.ForeColor = if ($incomplete) { [System.Drawing.Color]::Gold } else { [System.Drawing.Color]::FromArgb(100,255,100) }
         $tl.Font = New-Object System.Drawing.Font("Microsoft YaHei UI", 14, [System.Drawing.FontStyle]::Bold)
         $rf.Controls.Add($tl)
 
@@ -2039,26 +2682,32 @@ Process anomalies: $($ar.Count)
         [void]$rf.ShowDialog()
     }
 
-    # Cleanup temp directory only if ZIP is valid
-    $zipItem = Get-Item $ZIP -ErrorAction SilentlyContinue
-    if ($zipItem -and $zipItem.Length -gt 0) {
-        Remove-Item $DIR -Recurse -Force -ErrorAction SilentlyContinue
-        if (Test-Path $DIR) {
-            try {
-                $warnDir = Join-Path $BASE "cleanup_warn.log"
-                Add-Content $warnDir "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') collection dir still present after delete: $DIR" -Encoding UTF8
-            } catch {}
-            Write-Log "[WARN] Collection directory still present after delete: $DIR"
-            Flush-Log
-        }
-    } else {
-        Write-Log "[WARN] ZIP not generated or empty, keeping temp directory: $DIR"
-        Flush-Log
-    }
+    if ($incomplete) { $global:IRCode = 3; return }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 } catch {
     Close-Progress
     $em = "错误: $($_.Exception.Message)`n行: $($_.InvocationInfo.ScriptLineNumber)"
     Write-Log $em
     Flush-Log
     try { [System.Windows.Forms.MessageBox]::Show($em, "IR取证 - 错误", "OK", "Error") } catch {}
+    $global:IRCode = 2; return
 }
+
+$global:IRCode = 0

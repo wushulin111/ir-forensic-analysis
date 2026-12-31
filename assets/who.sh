@@ -1,4 +1,9 @@
-#!/bin/sh
+#!/bin/bash
+# 本地性能修正 + 证据完整性增强版。即使使用 sh 调用也切换到 Bash。
+if [ -z "$BASH_VERSION" ]; then exec /bin/bash "$0" "$@"; fi
+IR_SCRIPT=${BASH_SOURCE[0]}
+[[ $IR_SCRIPT == /* ]] || IR_SCRIPT="$PWD/$IR_SCRIPT"
+
 # POSIX兼容的模式匹配函数
 _match() { case "$1" in $2) return 0 ;; *) return 1 ;; esac; }
 # POSIX兼容的 echo -e 替代
@@ -30,8 +35,8 @@ set -o pipefail 2>/dev/null || true
 #        | 全局变量 |
 # --------------------------------------
 
-VER="2026.5.8@whoamicheck-version 8.0.0"
-WHOAMICHECK=$(whoami)
+VER="2026.12.30@whoamicheck-version 8.0.1-local.irplus.2"
+WHOAMICHECK=${USER:-$UID}
 
 # 默认路径
 CONF_PATH="$HOME/.whok"
@@ -42,12 +47,6 @@ OUTPUT_T="output/text"
 AUTHLOG_FILE="/var/log/auth.log"
 SECURE_FILE="/var/log/secure"
 IR_OUTPUT_DIR="/opt/ir_evidence"
-if ! mkdir -p "$IR_OUTPUT_DIR" 2>/dev/null; then
-    IR_OUTPUT_DIR="/tmp/ir_evidence"
-    mkdir -p "$IR_OUTPUT_DIR" 2>/dev/null || true
-fi
-chmod 700 "$IR_OUTPUT_DIR" 2>/dev/null || true
-IR_ARCHIVE="IR.tar.gz"
 
 # --------------------------------------
 #        | 颜色定义 |
@@ -82,12 +81,174 @@ _print_bar() {
     printf "${_RED}%50s${_R}\n" "[ $1 ]"
 }
 
-# 安全执行命令（IR收集用）
+# 本地测试版：仅给 -q 和 -a 启用时限。所有时限均为秒。
+_ir_init() {
+    case "$1" in
+        normal) IR_MODE=normal; IR_SHORT=20; IR_LONG=60; IR_PROC=75; IR_TOTAL=600; IR_PACK=300 ;;
+        --quick) IR_MODE=quick; IR_SHORT=8; IR_LONG=20; IR_PROC=25; IR_TOTAL=180; IR_PACK=180 ;;
+        *) echo '用法: bash who.sh -q [--quick] 或 bash who.sh -a [--quick]' >&2; return 2 ;;
+    esac
+    if ! command -v timeout >/dev/null || ! timeout -k 1 3 bash -c 'exit 0' </dev/null >/dev/null 2>&1; then
+        echo '未找到可用的 timeout -k。请检查 GNU coreutils 和 Bash，已停止以免无限等待。' >&2
+        return 2
+    fi
+    IR_DEADLINE=$((SECONDS+IR_TOTAL))
+    IR_TIMEOUTS=0; IR_SKIPPED=0; IR_EXHAUSTED=0; IR_TRUNCATED=0; IR_OTHER=0; IR_TIMING_ERROR=0
+    IR_CAPTURE_FILE=''; IR_LOGFILE=''; IR_TIMINGS=''; IR_PHASE=collect
+    export SYSTEMD_PAGER=cat SYSTEMD_COLORS=0
+    printf '模式 %s，采集预算 %ss，单项 %s/%ss，进程明细 %ss。归档单独计时。\n' "$IR_MODE" "$IR_TOTAL" "$IR_SHORT" "$IR_LONG" "$IR_PROC" >&2
+}
+
+_ir_notice() {
+    printf '%s\n' "$*" >&2
+    if [[ -n $IR_LOGFILE ]]; then
+        printf '%s\n' "$*" >> "$IR_LOGFILE" || IR_TIMING_ERROR=1
+    fi
+}
+
+_ir_record() {
+    if [[ -n $IR_TIMINGS ]]; then
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$IR_PHASE" "$1" "$2" "$3" "$4" "$5" "$6" >> "$IR_TIMINGS" || IR_TIMING_ERROR=1
+    fi
+}
+
+# 由 timeout 管理整个子命令组，包含管道。父进程保留已写入的文件。
+_ir_step() {
+    local label=$1 cap=$2 start=$SECONDS rc=0 state=ok duration remain
+    shift 2
+    remain=$((IR_DEADLINE-start))
+    if (( remain <= 0 || cap == 0 )); then
+        if (( remain <= 0 )); then state=budget_skipped; IR_EXHAUSTED=1; else state=quick_skipped; fi
+        IR_SKIPPED=$((IR_SKIPPED+1))
+        _ir_record "$label" "$start" 0 0 "$state" -
+        _ir_notice "[$start s] $label  $state"
+        return 125
+    fi
+    (( cap > remain )) && cap=$remain
+    _ir_notice "[$start s] 开始 $label，时限 $cap s"
+    if [[ -n $IR_CAPTURE_FILE ]]; then
+        timeout -k 3 "$cap" "$@" </dev/null >> "$IR_CAPTURE_FILE" 2>> "$_IR_LOG" || rc=$?
+    else
+        timeout -k 3 "$cap" "$@" </dev/null || rc=$?
+    fi
+    duration=$((SECONDS-start))
+    case "$rc" in
+        0) state=ok
+           if [[ ${IR_LIMITED_RESULT:-0} == 1 ]]; then state=limited; fi ;;
+        124|137) state=timeout_or_killed; IR_TIMEOUTS=$((IR_TIMEOUTS+1)) ;;
+        126|127) state=unavailable; IR_OTHER=$((IR_OTHER+1)) ;;
+        141) state=pipe_closed; IR_TRUNCATED=$((IR_TRUNCATED+1)) ;;
+        *) state=nonzero; IR_OTHER=$((IR_OTHER+1)) ;;
+    esac
+    _ir_record "$label" "$start" "$duration" "$cap" "$state" "$rc"
+    _ir_notice "[$SECONDS s] 结束 $label  $state  用时 $duration s  rc=$rc"
+    return "$rc"
+}
+
 _ir_run() {
-    local desc="$1" cmd="$2" outfile="$3"
-    echo "[$(date '+%H:%M:%S')] 收集: $desc" >> "$_IR_LOG"
-    eval "$cmd" >> "$outfile" 2>> "$_IR_LOG" || \
-        echo "[$(date '+%H:%M:%S')] 警告: $desc 命令失败或不可用" >> "$_IR_LOG"
+    local desc=$1 cmd=$2 outfile=$3 cap=$IR_SHORT scope='' IR_LIMITED_RESULT=0
+    case "$desc" in
+        suid|sgid|world_writable|world_writable_dirs|hidden_dirs|recent_modified|ssh_keys|tmp_exec_hash|capabilities|rpm_verify|debsums_check|unhide|encrypted_extensions|ransom_notes|bash_history|lsof|dpkg_verify|systemd_unit_contents|initd_contents|package_hook_contents|docker_inspect|docker_logs_tail|pm2_processes|pm2_logs|copy_system_logs|copy_nginx_logs|copy_pm2_logs|journal_auth)
+            cap=$IR_LONG ;;
+    esac
+    if [[ $IR_MODE == quick ]]; then
+        scope='-xdev'
+        case "$desc" in
+            rpm_verify|debsums_check|unhide|capabilities) cap=0 ;;
+            tmp_exec|tmp_exec_hash|recent_system_modified|ransom_notes|encrypted_extensions|bash_history)
+                cmd=${cmd/ -type f / -xdev -type f }
+                ;;
+        esac
+    fi
+    # 快速模式只核验指定软件包，并从最近 3000 条日志中过滤。正常模式保留完整命令。
+    if [[ $IR_MODE == quick ]]; then
+        case "$desc" in
+            dpkg_verify)
+                IR_LIMITED_RESULT=1; cap=8
+                cmd='command -v dpkg >/dev/null || exit 127
+                    echo "scope: bash coreutils openssh-server sudo systemd cron libpam-modules util-linux"
+                    dpkg -V bash coreutils openssh-server sudo systemd cron libpam-modules util-linux' ;;
+            journal_auth)
+                IR_LIMITED_RESULT=1; cap=8
+                cmd='command -v journalctl >/dev/null || exit 127
+                    echo "scope: matches in last 3000 journal entries (not 7 days or all boot warnings)"
+                    journalctl --quiet --no-pager -n 3000 -o short-iso | awk "/sshd|sudo|systemd-logind|[Ww]arning|[Ee]rror/"' ;;
+        esac
+    fi
+    # PM2 不在采集环境 PATH 时仅核对已有 PID 记录与日志，不启动守护进程或加载用户 shell。
+    if [[ $desc == pm2_processes || $desc == pm2_logs ]]; then
+        if ! command -v pm2 >/dev/null 2>&1 || [[ ! -S /root/.pm2/rpc.sock ]]; then
+            IR_LIMITED_RESULT=1; cap=$IR_SHORT
+            if [[ $desc == pm2_processes ]]; then
+                cmd='[[ -d /root/.pm2/pids && ! -L /root/.pm2 && ! -L /root/.pm2/pids ]] || exit 127
+                    echo "scope: existing PM2 PID records, not proof of running processes"
+                    for f in /root/.pm2/pids/*.pid; do
+                        [[ -f $f && ! -L $f ]] || continue
+                        pid=$(head -c 16 -- "$f") || exit 1
+                        [[ $pid =~ ^[0-9]+$ ]] && printf "%s\t%s\n" "${f##*/}" "$pid"
+                    done; true'
+            else
+                cmd='[[ -d /root/.pm2/logs && ! -L /root/.pm2 && ! -L /root/.pm2/logs ]] || exit 127
+                    echo "scope: last 2000 lines of local PM2 logs combined"
+                    find /root/.pm2/logs -maxdepth 1 -type f -name "*.log" -size -100M -exec tail -n 2000 -v -- {} + | tail -n 2000'
+            fi
+        fi
+    fi
+    # 在进入虚拟目录前剪枝。/proc 明细由单独的有时限任务处理。
+    case "$desc" in
+        ssh_keys|suid|sgid|world_writable|world_writable_dirs|hidden_dirs|recent_modified)
+            if [[ $desc != ssh_keys ]]; then cmd=${cmd/ 2>\/dev\/null/ -print 2>\/dev\/null}; fi
+            cmd="find / $scope \\( -path /proc -o -path /sys -o -path /dev -o -path /run -o -path /snap -o -path /var/lib/docker -o -path /var/lib/containerd -o -path \"\$1\" \\) -prune -o ${cmd#find / }" ;;
+    esac
+    # 命令文本均为本脚本内的固定采集项，不把证据路径拼入命令。
+    local IR_CAPTURE_FILE="$outfile"
+    _ir_step "$desc" "$cap" bash -o pipefail -c "$cmd" ir-collect "$IR_OUTPUT_DIR" || :
+}
+
+_ir_console() {
+    local label=$1 cap=$2; shift 2
+    _ir_step "$label" "$cap" "$@" || :
+}
+
+_ir_all() {
+    _ir_init "$1" || return $?
+    local job
+    for job in fk_portstatus fk_procserv fk_devicestatus fk_baseinfo fk_history fk_userinfo fk_crontab \
+               fk_service_startup_enhanced fk_fileinfo fk_filemove fk_filesystem_enhanced fk_backdoor_check \
+               fk_auth_enhanced fk_log_analysis_enhanced fk_wsfinder; do
+        _ir_console "$job" "$IR_LONG" bash -c '. "$1" || exit 2; "$2"' ir-stage "$IR_SCRIPT" "$job"
+    done
+    _ir_notice "巡检结束，超时或被终止 $IR_TIMEOUTS，主动跳过 $IR_SKIPPED，管道主动截断 $IR_TRUNCATED，其他非零 $IR_OTHER"
+    if (( IR_TIMEOUTS || IR_SKIPPED )); then return 3; fi
+    return 0
+}
+
+_ir_proc() {
+    local COLLECT_DIR="$1" pid_path n=0
+    for pid_path in /proc/[0-9]*; do
+        n=$((n+1))
+        if (( n % 100 == 0 )); then printf '  /proc 已遍历 %d 个进程目录\n' "$n" >&2; fi
+        local p=${pid_path##*/}
+        echo "=== PID $p ===" >> "$COLLECT_DIR/1_volatile/proc_exe_links.txt"
+        ls -ln /proc/$p/exe 2>/dev/null >> "$COLLECT_DIR/1_volatile/proc_exe_links.txt"
+        echo "=== PID $p ===" >> "$COLLECT_DIR/1_volatile/proc_maps.txt"
+        cat /proc/$p/maps 2>/dev/null >> "$COLLECT_DIR/1_volatile/proc_maps.txt"
+        echo "=== PID $p ===" >> "$COLLECT_DIR/1_volatile/proc_environ.txt"
+        tr '\0' '\n' 2>/dev/null < /proc/$p/environ | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' >> "$COLLECT_DIR/1_volatile/proc_environ.txt"
+        echo "=== PID $p ===" >> "$COLLECT_DIR/1_volatile/proc_fd.txt"
+        ls -ln /proc/$p/fd 2>/dev/null >> "$COLLECT_DIR/1_volatile/proc_fd.txt"
+        echo "=== PID $p ===" >> "$COLLECT_DIR/1_volatile/proc_cmdline.txt"
+        cat /proc/$p/cmdline 2>/dev/null | tr '\0' ' ' >> "$COLLECT_DIR/1_volatile/proc_cmdline.txt"
+        echo >> "$COLLECT_DIR/1_volatile/proc_cmdline.txt"
+        echo "=== PID $p ===" >> "$COLLECT_DIR/1_volatile/proc_status.txt"
+        grep -E '^(Name|State|Pid|PPid|Uid|Gid|NSpid|CapEff|NoNewPrivs|Seccomp):' /proc/$p/status 2>/dev/null >> "$COLLECT_DIR/1_volatile/proc_status.txt"
+        echo "=== PID $p ===" >> "$COLLECT_DIR/1_volatile/proc_cgroup.txt"
+        cat /proc/$p/cgroup 2>/dev/null >> "$COLLECT_DIR/1_volatile/proc_cgroup.txt"
+        echo "=== PID $p ===" >> "$COLLECT_DIR/1_volatile/proc_cwd_root.txt"
+        ls -ln /proc/$p/cwd /proc/$p/root 2>/dev/null >> "$COLLECT_DIR/1_volatile/proc_cwd_root.txt"
+    done
+
+    return 0
 }
 
 # 检测OS类型
@@ -158,7 +319,9 @@ help_cn()
     printf "\t%-${W1}s %-${W2}s\n" "-w --webshell [PATH]"      "Webshell检测 [default:/var/www;/www/wwwroot]"
     printf "\n"
     printf "  %-${W1}s %-${W2}s\n" "OUTPUT" ""
-    printf "\t%-${W1}s %-${W2}s\n" "-q --pack"                 "IR全量取证收集+打包(按挥发性排序)"
+    printf "\t%-${W1}s %-${W2}s\n" "-q --pack"                 "IR取证收集+打包，含耗时记录、超时保护"
+    printf "\t%-${W1}s %-${W2}s\n" "-q --quick"                "快速打包（缩短时限，限制软件包和日志范围，跳过4个重任务）"
+    printf "\t%-${W1}s %-${W2}s\n" "-a --quick"                "原有巡检流程，使用较短时限"
     printf "\n"
 }
 
@@ -262,7 +425,7 @@ fk_devicestatus()
     _print_bar "系统状态"
 
     local MEM=$(free -m 2>/dev/null | awk 'NR==2{printf "%.1f%% (已用%dm/总量%dm)", $3*100/$2, $3, $2}')
-    local DISK=$(df -h 2>/dev/null | awk '$NF=="/"{printf "%s (已用/总量)", $5}')
+    local DISK=$(df -h / 2>/dev/null | awk '$NF=="/"{printf "%s (已用/总量)", $5}')
     local LOAD=$(cat /proc/loadavg 2>/dev/null | awk '{printf "%s %s %s (1/5/15min)", $1, $2, $3}')
     local CPU_N=$(nproc 2>/dev/null || echo "?")
 
@@ -1192,26 +1355,37 @@ fk_ir_collect()
 {
     local COLLECT_DIR="$1"
     mkdir -p "$COLLECT_DIR/1_volatile" "$COLLECT_DIR/2_accounts" "$COLLECT_DIR/3_persistence" "$COLLECT_DIR/4_backdoor" "$COLLECT_DIR/5_system" "$COLLECT_DIR/6_logs" "$COLLECT_DIR/7_filesystem" "$COLLECT_DIR/whoamicheck"
+    [ "$?" -eq 0 ] || return 1
     _IR_LOG="$COLLECT_DIR/collection.log"
 
     echo "[=== 取证收集开始 $(date) ===]" | tee -a "$_IR_LOG"
-    echo "主机: $(hostname) | 内核: $(uname -r) | 收集者: $(whoami)" >> "$_IR_LOG"
+    echo "主机: $(hostname) | 内核: $(uname -r) | 收集者 UID: $UID" >> "$_IR_LOG"
+    _ir_run "collector_context" "id; umask; date -Ins; echo \"SCRIPT=$IR_SCRIPT\"; sha256sum \"$IR_SCRIPT\" 2>/dev/null; echo '=== tools ==='; for c in bash timeout tar gzip sha256sum ss netstat lsof iptables iptables-save ip6tables-save nft ufw sshd systemctl dpkg debsums unhide docker pm2 nginx journalctl; do printf '%-18s ' \"\$c\"; command -v \"\$c\" || echo MISSING; done" "$COLLECT_DIR/collector_context.txt"
 
     # ===== 1. 网络（最易失） =====
     echoe "${_CYAN}[1/9] 收集网络连接信息（最易失）...${_R}"
     _ir_run "netstat" "netstat -antulp" "$COLLECT_DIR/1_volatile/netstat.txt"
-    _ir_run "ss" "ss -antulp" "$COLLECT_DIR/1_volatile/ss.txt"
-    _ir_run "arp" "arp -a" "$COLLECT_DIR/1_volatile/arp.txt"
-    _ir_run "route" "ip route" "$COLLECT_DIR/1_volatile/route.txt"
+    _ir_run "ss" "ss -antup" "$COLLECT_DIR/1_volatile/ss.txt"
+    _ir_run "ss_listen" "ss -lntup" "$COLLECT_DIR/1_volatile/ss_listen.txt"
+    _ir_run "arp" "arp -an" "$COLLECT_DIR/1_volatile/arp.txt"
+    _ir_run "route" "ip route; echo '--- IPv6 ---'; ip -6 route" "$COLLECT_DIR/1_volatile/route.txt"
+    _ir_run "ip_address" "ip -br addr; echo '--- addresses ---'; ip addr" "$COLLECT_DIR/1_volatile/ip_address.txt"
+    _ir_run "ip_neigh" "ip neigh" "$COLLECT_DIR/1_volatile/ip_neigh.txt"
+    _ir_run "hosts_resolver" "for f in /etc/hosts /etc/resolv.conf /etc/nsswitch.conf; do echo \"=== \$f ===\"; cat \"\$f\" 2>/dev/null; done" "$COLLECT_DIR/1_volatile/hosts_resolver.txt"
     _ir_run "/proc/net/tcp" "cat /proc/net/tcp /proc/net/tcp6 2>/dev/null" "$COLLECT_DIR/1_volatile/proc_net_tcp.txt"
     _ir_run "/proc/net/udp" "cat /proc/net/udp /proc/net/udp6 2>/dev/null" "$COLLECT_DIR/1_volatile/proc_net_udp.txt"
     _ir_run "iptables" "iptables -L -n -v 2>/dev/null" "$COLLECT_DIR/1_volatile/iptables.txt"
+    _ir_run "iptables_save" "iptables-save 2>/dev/null" "$COLLECT_DIR/1_volatile/iptables_save.txt"
+    _ir_run "ip6tables_save" "ip6tables-save 2>/dev/null" "$COLLECT_DIR/1_volatile/ip6tables_save.txt"
+    _ir_run "nft_ruleset" "nft list ruleset 2>/dev/null" "$COLLECT_DIR/1_volatile/nft_ruleset.txt"
+    _ir_run "ufw_status" "ufw status verbose 2>/dev/null" "$COLLECT_DIR/1_volatile/ufw_status.txt"
 
     # ===== 2. 进程（高易失） =====
     echoe "${_CYAN}[2/9] 收集进程信息（高易失）...${_R}"
     _ir_run "ps_aux" "ps auxww" "$COLLECT_DIR/1_volatile/processes.txt"
     _ir_run "ps_ef" "ps -ef" "$COLLECT_DIR/1_volatile/ps_ef.txt"
-    _ir_run "lsof" "lsof +c 15 2>/dev/null" "$COLLECT_DIR/1_volatile/lsof.txt"
+    _ir_run "lsof" "lsof -nP -l +c 15 2>/dev/null" "$COLLECT_DIR/1_volatile/lsof.txt"
+    _ir_run "lsof_deleted" "lsof -nP +L1 2>/dev/null" "$COLLECT_DIR/1_volatile/lsof_deleted.txt"
     _ir_run "top" "top -bn1" "$COLLECT_DIR/1_volatile/top.txt"
 
     echoe "${_CYAN}  深度采集 /proc ...${_R}"
@@ -1220,35 +1394,31 @@ fk_ir_collect()
     > "$COLLECT_DIR/1_volatile/proc_environ.txt"
     > "$COLLECT_DIR/1_volatile/proc_fd.txt"
     > "$COLLECT_DIR/1_volatile/proc_cmdline.txt"
+    > "$COLLECT_DIR/1_volatile/proc_status.txt"
+    > "$COLLECT_DIR/1_volatile/proc_cgroup.txt"
+    > "$COLLECT_DIR/1_volatile/proc_cwd_root.txt"
 
-    for pid_path in /proc/[0-9]*; do
-        local p=${pid_path##*/}
-        echo "=== PID $p ===" >> "$COLLECT_DIR/1_volatile/proc_exe_links.txt"
-        ls -l /proc/$p/exe 2>/dev/null >> "$COLLECT_DIR/1_volatile/proc_exe_links.txt"
-        echo "=== PID $p ===" >> "$COLLECT_DIR/1_volatile/proc_maps.txt"
-        cat /proc/$p/maps 2>/dev/null >> "$COLLECT_DIR/1_volatile/proc_maps.txt"
-        echo "=== PID $p ===" >> "$COLLECT_DIR/1_volatile/proc_environ.txt"
-        cat /proc/$p/environ 2>/dev/null | tr '\0' '\n' >> "$COLLECT_DIR/1_volatile/proc_environ.txt"
-        echo "=== PID $p ===" >> "$COLLECT_DIR/1_volatile/proc_fd.txt"
-        ls -l /proc/$p/fd 2>/dev/null >> "$COLLECT_DIR/1_volatile/proc_fd.txt"
-        echo "=== PID $p ===" >> "$COLLECT_DIR/1_volatile/proc_cmdline.txt"
-        cat /proc/$p/cmdline 2>/dev/null | tr '\0' ' ' >> "$COLLECT_DIR/1_volatile/proc_cmdline.txt"
-        echo >> "$COLLECT_DIR/1_volatile/proc_cmdline.txt"
-    done
+    _ir_step proc_details "$IR_PROC" bash -c '. "$1" || exit 2; _ir_proc "$2"' ir-proc "$IR_SCRIPT" "$COLLECT_DIR" || :
 
     # ===== 3. 账号 =====
     echoe "${_CYAN}[3/9] 收集账号信息...${_R}"
     _ir_run "passwd" "cat /etc/passwd" "$COLLECT_DIR/2_accounts/passwd.txt"
-    _ir_run "shadow" "cat /etc/shadow 2>/dev/null" "$COLLECT_DIR/2_accounts/shadow.txt"
+    printf "%s\n" "[SKIP] 原始口令散列不写入取证包" > "$COLLECT_DIR/2_accounts/shadow.txt"
     _ir_run "group" "cat /etc/group" "$COLLECT_DIR/2_accounts/group.txt"
     _ir_run "last" "last -i" "$COLLECT_DIR/2_accounts/last.txt"
     _ir_run "lastlog" "lastlog" "$COLLECT_DIR/2_accounts/lastlog.txt"
     _ir_run "who" "who -a" "$COLLECT_DIR/2_accounts/who.txt"
     _ir_run "UID0" "awk -F: '\$3==0{print \$1}' /etc/passwd" "$COLLECT_DIR/2_accounts/uid0_accounts.txt"
     _ir_run "sudoers" "cat /etc/sudoers 2>/dev/null" "$COLLECT_DIR/2_accounts/sudoers.txt"
-    _ir_run "ssh_keys" "find / -name authorized_keys -exec ls -la {} \\; -exec cat {} \\; 2>/dev/null" "$COLLECT_DIR/2_accounts/ssh_authorized_keys.txt"
+    _ir_run "sudoers_all" "for f in /etc/sudoers /etc/sudoers.d/*; do [ -f \"\$f\" ] || continue; echo \"=== \$f ===\"; cat \"\$f\" 2>/dev/null; done" "$COLLECT_DIR/2_accounts/sudoers_all.txt"
+    _ir_run "ssh_keys" "find / -type f -name authorized_keys -exec ls -lan {} \\; -exec cat {} \\; 2>/dev/null" "$COLLECT_DIR/2_accounts/ssh_authorized_keys.txt"
     _ir_run "empty_password" "awk -F: '\$2==\"\"' /etc/shadow 2>/dev/null" "$COLLECT_DIR/2_accounts/empty_password_accounts.txt"
     _ir_run "sshd_config" "grep -E '^\\s*(PermitRootLogin|PasswordAuthentication|PubkeyAuthentication|UsePAM|Port|AllowUsers|DenyUsers|PermitEmptyPasswords|MaxAuthTries)' /etc/ssh/sshd_config 2>/dev/null" "$COLLECT_DIR/2_accounts/sshd_config_audit.txt"
+    _ir_run "sshd_effective" "sshd -T 2>/dev/null" "$COLLECT_DIR/2_accounts/sshd_config_effective.txt"
+    _ir_run "sshd_configs_all" "for f in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; do [ -f \"\$f\" ] || continue; echo \"=== \$f ===\"; cat \"\$f\" 2>/dev/null; done" "$COLLECT_DIR/2_accounts/sshd_config_files.txt"
+    _ir_run "pam_config" "find /etc/pam.d -maxdepth 1 -type f -print -exec cat {} \\; 2>/dev/null" "$COLLECT_DIR/2_accounts/pam_config.txt"
+    _ir_run "login_defs" "cat /etc/login.defs /etc/security/pwquality.conf /etc/security/faillock.conf 2>/dev/null" "$COLLECT_DIR/2_accounts/login_policy.txt"
+    _ir_run "account_status" "while IFS=: read -r u rest; do echo \"=== \$u ===\"; passwd -S \"\$u\" 2>&1; chage -l \"\$u\" 2>&1; done < /etc/passwd" "$COLLECT_DIR/2_accounts/account_status.txt"
     _ir_run "lastb" "lastb 2>/dev/null | head -200" "$COLLECT_DIR/2_accounts/lastb.txt"
 
     # ===== 4. 持久化 =====
@@ -1274,6 +1444,8 @@ fk_ir_collect()
     _ir_run "ld_so_preload" "cat /etc/ld.so.preload 2>/dev/null" "$COLLECT_DIR/3_persistence/ld_so_preload.txt"
     _ir_run "ld_so_conf" "cat /etc/ld.so.conf 2>/dev/null && cat /etc/ld.so.conf.d/* 2>/dev/null" "$COLLECT_DIR/3_persistence/ld_so_conf.txt"
     _ir_run "systemd_timers" "systemctl list-timers --all 2>/dev/null" "$COLLECT_DIR/3_persistence/systemd_timers.txt"
+    _ir_run "systemd_unit_contents" "systemctl list-unit-files --type=service --state=enabled --no-legend 2>/dev/null | awk '{print \$1}' | while read -r u; do echo \"=== \$u ===\"; systemctl cat \"\$u\" --no-pager 2>&1; done" "$COLLECT_DIR/3_persistence/systemd_unit_contents.txt"
+    _ir_run "initd_contents" "for f in /etc/init.d/*; do [ -f \"\$f\" ] || continue; echo \"=== \$f ===\"; cat \"\$f\" 2>/dev/null; done" "$COLLECT_DIR/3_persistence/initd_contents.txt"
 
     # ===== 4b. 持久化增强项（v8.1+ 新增） =====
     echoe "${_CYAN}  持久化增强检测（v8.1+）...${_R}"
@@ -1282,16 +1454,25 @@ fk_ir_collect()
     _ir_run "bashrc_profile" \
       "for u in /root /home/*; do echo \"=== \$u/.bashrc ===\"; cat \$u/.bashrc 2>/dev/null; echo \"=== \$u/.profile ===\"; cat \$u/.profile 2>/dev/null; echo \"=== \$u/.zshrc ===\"; cat \$u/.zshrc 2>/dev/null; done" \
       "$COLLECT_DIR/3_persistence/bashrc_profile.txt"
+    _ir_run "shell_startup_extra" \
+      "for f in /etc/profile /etc/bash.bashrc; do echo \"=== \$f ===\"; cat \"\$f\" 2>/dev/null; done; for u in /root /home/*; do for n in .bash_profile .bash_login .bash_aliases; do f=\"\$u/\$n\"; [ -f \"\$f\" ] || continue; echo \"=== \$f ===\"; cat \"\$f\" 2>/dev/null; done; done" \
+      "$COLLECT_DIR/3_persistence/shell_startup_extra.txt"
 
     # 用户级 systemd 用户服务
     _ir_run "user_systemd" \
       "for u in /root /home/*; do ls -laR \"\$u/.config/systemd/user/\" 2>/dev/null; done" \
       "$COLLECT_DIR/3_persistence/user_systemd.txt"
+    _ir_run "user_systemd_contents" \
+      "find /root/.config/systemd /home -path '*/.config/systemd/*' -type f -print -exec cat {} \\; 2>/dev/null" \
+      "$COLLECT_DIR/3_persistence/user_systemd_contents.txt"
 
     # 内核模块持久化
     _ir_run "modules_load" \
       "cat /etc/modules-load.d/*.conf 2>/dev/null; cat /etc/modules 2>/dev/null; ls /etc/modprobe.d/*.conf 2>/dev/null" \
       "$COLLECT_DIR/3_persistence/modules_load.txt"
+    _ir_run "modprobe_config" \
+      "find /etc/modprobe.d -maxdepth 1 -type f -name '*.conf' -print -exec cat {} \\; 2>/dev/null" \
+      "$COLLECT_DIR/3_persistence/modprobe_config.txt"
 
     # XDG 自动启动
     _ir_run "xdg_autostart" \
@@ -1302,31 +1483,43 @@ fk_ir_collect()
     _ir_run "pkg_hooks" \
       "ls -la /etc/apt/apt.conf.d/ 2>/dev/null; ls -la /etc/yum.repos.d/ 2>/dev/null; ls -la /etc/dnf/dnf.conf 2>/dev/null" \
       "$COLLECT_DIR/3_persistence/pkg_hooks.txt"
+    _ir_run "package_hook_contents" \
+      "find /etc/apt/apt.conf.d /etc/apt/apt.conf /etc/yum.repos.d /etc/dnf -maxdepth 2 -type f -print -exec cat {} \\; 2>/dev/null" \
+      "$COLLECT_DIR/3_persistence/package_hook_contents.txt"
 
 
     # ===== 5. 系统 =====
     echoe "${_CYAN}[5/9] 收集系统信息...${_R}"
     _ir_run "system_info" "uname -a && hostname && cat /etc/os-release && date && uptime" "$COLLECT_DIR/5_system/system_info.txt"
-    _ir_run "dmesg" "dmesg 2>/dev/null | tail -100" "$COLLECT_DIR/5_system/dmesg.txt"
+    _ir_run "dmesg" "dmesg 2>/dev/null" "$COLLECT_DIR/5_system/dmesg.txt"
     _ir_run "mount" "mount" "$COLLECT_DIR/5_system/mount.txt"
     _ir_run "lsmod" "lsmod" "$COLLECT_DIR/5_system/lsmod.txt"
-    _ir_run "env" "env" "$COLLECT_DIR/5_system/env.txt"
+    _ir_run "env" "compgen -e" "$COLLECT_DIR/5_system/env.txt"
     _ir_run "docker_ps" "docker ps -a 2>/dev/null" "$COLLECT_DIR/5_system/docker_ps.txt"
+    _ir_run "docker_ps_full" "docker ps -a --no-trunc 2>/dev/null" "$COLLECT_DIR/5_system/docker_ps_full.txt"
+    _ir_run "docker_inspect" "ids=\$(docker ps -aq 2>/dev/null); [ -n \"\$ids\" ] && docker inspect \$ids 2>/dev/null" "$COLLECT_DIR/5_system/docker_inspect.json"
+    _ir_run "docker_logs_tail" "for id in \$(docker ps -aq 2>/dev/null); do echo \"=== CONTAINER \$id ===\"; docker logs --tail 2000 \"\$id\" 2>&1; done" "$COLLECT_DIR/5_system/docker_logs_tail2000.txt"
+    _ir_run "docker_inventory" "docker network ls 2>/dev/null; docker volume ls 2>/dev/null; docker images --digests --no-trunc 2>/dev/null" "$COLLECT_DIR/5_system/docker_inventory.txt"
+    _ir_run "pm2_processes" "pm2 list 2>/dev/null; pm2 jlist 2>/dev/null" "$COLLECT_DIR/5_system/pm2_processes.json.txt"
+    _ir_run "pm2_logs" "pm2 logs --nostream --lines 2000 2>/dev/null" "$COLLECT_DIR/6_logs/pm2_logs_tail2000.txt"
+    _ir_run "copy_pm2_logs" "mkdir -p \"$COLLECT_DIR/6_logs/raw_pm2\"; find /root/.pm2/logs -maxdepth 1 -type f -size -100M -exec cp -a -t \"$COLLECT_DIR/6_logs/raw_pm2\" -- {} + 2>/dev/null; chmod -R go-rwx \"$COLLECT_DIR/6_logs/raw_pm2\" 2>/dev/null" "$COLLECT_DIR/6_logs/copy_pm2_logs.txt"
     _ir_run "kube_pods" "kubectl get pods -A 2>/dev/null" "$COLLECT_DIR/5_system/kube_pods.txt"
 
     # ===== 6. 文件/权限 =====
     echoe "${_CYAN}[6/9] 收集文件与权限信息...${_R}"
     _ir_run "suid" "find / -perm -4000 -type f 2>/dev/null" "$COLLECT_DIR/4_backdoor/suid_files.txt"
     _ir_run "sgid" "find / -perm -2000 -type f 2>/dev/null" "$COLLECT_DIR/4_backdoor/sgid_files.txt"
-    _ir_run "world_writable" "find / -perm -o+w -type f 2>/dev/null | head -500" "$COLLECT_DIR/7_filesystem/world_writable.txt"
+    _ir_run "world_writable" "find / -perm -o+w -type f 2>/dev/null" "$COLLECT_DIR/7_filesystem/world_writable.txt"
+    _ir_run "world_writable_dirs" "find / -type d -perm -o+w ! -perm -1000 2>/dev/null" "$COLLECT_DIR/7_filesystem/world_writable_dirs_nosticky.txt"
     _ir_run "tmp_exec" "find /tmp /var/tmp /dev/shm -type f -executable 2>/dev/null" "$COLLECT_DIR/7_filesystem/tmp_executable.txt"
     _ir_run "tmp_exec_hash" "find /tmp /var/tmp /dev/shm -type f -executable -exec sha256sum {} \\; 2>/dev/null" "$COLLECT_DIR/7_filesystem/tmp_executable_hash.txt"
-    _ir_run "hidden_dirs" "find / -name '.*' -type d 2>/dev/null | grep -v '/proc\|/sys\|\.pnpm\|node_modules\|\.git\|\.cache\|\.github' | head -200" "$COLLECT_DIR/7_filesystem/hidden_dirs.txt"
-    _ir_run "recent_modified" "find / -type f -mtime -3 2>/dev/null | grep -v '/proc\|/sys\|/dev\|/run' | head -500" "$COLLECT_DIR/7_filesystem/recent_modified.txt"
+    _ir_run "hidden_dirs" "find / -name '.*' -type d 2>/dev/null | grep -v '/proc\|/sys\|\.pnpm\|node_modules\|\.git\|\.cache\|\.github'" "$COLLECT_DIR/7_filesystem/hidden_dirs.txt"
+    _ir_run "recent_modified" "find / -type f -mtime -3 2>/dev/null | grep -v '/proc\|/sys\|/dev\|/run'" "$COLLECT_DIR/7_filesystem/recent_modified.txt"
     _ir_run "recent_system_modified" "find /etc /usr/bin /usr/sbin -mtime -3 -type f 2>/dev/null" "$COLLECT_DIR/7_filesystem/recent_system_modified.txt"
     _ir_run "capabilities" "getcap -r / 2>/dev/null" "$COLLECT_DIR/4_backdoor/capabilities.txt"
     _ir_run "rpm_verify" "rpm -Va 2>/dev/null | head -100" "$COLLECT_DIR/4_backdoor/rpm_verify.txt"
     _ir_run "debsums_check" "debsums -c 2>/dev/null | head -100" "$COLLECT_DIR/4_backdoor/debsums_check.txt"
+    _ir_run "dpkg_verify" "command -v dpkg >/dev/null 2>&1 && dpkg -V" "$COLLECT_DIR/4_backdoor/dpkg_verify.txt"
     _ir_run "gates_trojan" "ls -la /etc/rc.d/rc3.d/S97* /etc/rc.d/init.d/DbSecurity* /etc/rc.d/init.d/selinux /usr/bin/bsd-port /usr/bin/dpkgd /usr/bin/.sshd 2>/dev/null" "$COLLECT_DIR/4_backdoor/gates_trojan.txt"
     _ir_run "unhide" "unhide proc 2>/dev/null; unhide tcp 2>/dev/null" "$COLLECT_DIR/4_backdoor/unhide.txt"
     _ir_run "ssh_softlink" "ls -la /tmp/su /tmp/chsh /tmp/chfn /dev/shm/su 2>/dev/null" "$COLLECT_DIR/4_backdoor/ssh_softlink.txt"
@@ -1335,9 +1528,12 @@ fk_ir_collect()
 
     # ===== 7. Web/日志 =====
     echoe "${_CYAN}[7/9] 收集Web与日志信息...${_R}"
-    _ir_run "web_dirs" "ls -laR /var/www/ 2>/dev/null | head -500" "$COLLECT_DIR/6_logs/web_directory.txt"
-    _ir_run "web_wwwroot" "ls -laR /www/wwwroot/ 2>/dev/null | head -500" "$COLLECT_DIR/6_logs/web_wwwroot.txt"
+    _ir_run "web_dirs" "ls -laR /var/www/ 2>/dev/null" "$COLLECT_DIR/6_logs/web_directory.txt"
+    _ir_run "web_wwwroot" "ls -laR /www/wwwroot/ 2>/dev/null" "$COLLECT_DIR/6_logs/web_wwwroot.txt"
     _ir_run "nginx_conf" "cat /etc/nginx/nginx.conf 2>/dev/null" "$COLLECT_DIR/6_logs/nginx_conf.txt"
+    _ir_run "nginx_effective" "nginx -T 2>&1" "$COLLECT_DIR/6_logs/nginx_effective.txt"
+    _ir_run "nginx_config_bundle" "mkdir -p \"$COLLECT_DIR/6_logs/raw_nginx_config\"; cp -a /etc/nginx/. \"$COLLECT_DIR/6_logs/raw_nginx_config/\" 2>/dev/null; chmod -R go-rwx \"$COLLECT_DIR/6_logs/raw_nginx_config\" 2>/dev/null" "$COLLECT_DIR/6_logs/nginx_config_copy.txt"
+    _ir_run "copy_nginx_logs" "mkdir -p \"$COLLECT_DIR/6_logs/raw_nginx\"; find /var/log/nginx -maxdepth 1 -type f -size -100M \\( -name 'access.log*' -o -name 'error.log*' \\) -exec cp -a -t \"$COLLECT_DIR/6_logs/raw_nginx\" -- {} + 2>/dev/null; chmod -R go-rwx \"$COLLECT_DIR/6_logs/raw_nginx\" 2>/dev/null" "$COLLECT_DIR/6_logs/copy_nginx_logs.txt"
     _ir_run "apache_conf" "cat /etc/httpd/conf/httpd.conf 2>/dev/null; cat /etc/apache2/apache2.conf 2>/dev/null" "$COLLECT_DIR/6_logs/apache_conf.txt"
     _ir_run "nginx_access_top_ip" "awk '{print \$1}' /var/log/nginx/access.log 2>/dev/null | sort | uniq -c | sort -rn | head -20" "$COLLECT_DIR/6_logs/nginx_access_top_ip.txt"
     _ir_run "nginx_access_top_url" "awk '{print \$7}' /var/log/nginx/access.log 2>/dev/null | sort | uniq -c | sort -rn | head -20" "$COLLECT_DIR/6_logs/nginx_access_top_url.txt"
@@ -1352,10 +1548,14 @@ fk_ir_collect()
     _ir_run "secure_log" "cat /var/log/secure 2>/dev/null" "$COLLECT_DIR/6_logs/secure_log.txt"
     _ir_run "syslog" "cat /var/log/syslog 2>/dev/null | tail -2000" "$COLLECT_DIR/6_logs/syslog.txt"
     _ir_run "messages" "cat /var/log/messages 2>/dev/null | tail -2000" "$COLLECT_DIR/6_logs/messages.txt"
+    _ir_run "copy_auth_logs" "mkdir -p \"$COLLECT_DIR/6_logs/raw_auth\"; find /var/log -maxdepth 1 -type f -size -100M \\( -name 'auth.log*' -o -name 'secure*' -o -name 'btmp*' -o -name 'wtmp*' -o -name 'lastlog*' \\) -exec cp -a -t \"$COLLECT_DIR/6_logs/raw_auth\" -- {} + 2>/dev/null; chmod -R go-rwx \"$COLLECT_DIR/6_logs/raw_auth\" 2>/dev/null" "$COLLECT_DIR/6_logs/copy_auth_logs.txt"
+    _ir_run "copy_system_logs" "mkdir -p \"$COLLECT_DIR/6_logs/raw_system\"; find /var/log -maxdepth 1 -type f -size -100M \\( -name 'syslog*' -o -name 'messages*' -o -name 'kern.log*' -o -name 'daemon.log*' -o -name 'debug*' \\) -exec cp -a -t \"$COLLECT_DIR/6_logs/raw_system\" -- {} + 2>/dev/null; chmod -R go-rwx \"$COLLECT_DIR/6_logs/raw_system\" 2>/dev/null" "$COLLECT_DIR/6_logs/copy_system_logs.txt"
+    _ir_run "journal_auth" "echo '=== auth/sudo/systemd-logind last 7 days ==='; journalctl --no-pager -o short-iso -u ssh -u sshd -u sudo -u systemd-logind --since '7 days ago' 2>/dev/null; echo '=== boot warnings ==='; journalctl -b -p warning --no-pager -o short-iso 2>/dev/null" "$COLLECT_DIR/6_logs/journal_auth_boot_warnings.txt"
+    _ir_run "log_inventory" "find /var/log -maxdepth 1 -type f -printf '%p\\t%s bytes\\t%TY-%Tm-%TdT%TH:%TM:%TS\\n' 2>/dev/null; echo '=== journal disk ==='; journalctl --disk-usage 2>/dev/null" "$COLLECT_DIR/6_logs/log_inventory.txt"
     _ir_run "wtmp" "last -f /var/log/wtmp 2>/dev/null" "$COLLECT_DIR/6_logs/wtmp.txt"
     _ir_run "btmp" "lastb -f /var/log/btmp 2>/dev/null | head -100" "$COLLECT_DIR/6_logs/btmp.txt"
     _ir_run "lastb_bruteforce" "lastb 2>/dev/null | grep -oP '\\d+\\.\\d+\\.\\d+\\.\\d+' | sort | uniq -c | sort -rn | head -30" "$COLLECT_DIR/6_logs/lastb_bruteforce.txt"
-    _ir_run "bash_history" "find /home /root -name '.*sh_history' -exec echo '=== {} ===' \\; -exec cat {} \\; 2>/dev/null" "$COLLECT_DIR/6_logs/bash_history.txt"
+    _ir_run "bash_history" "find /home /root -type f -name '.*sh_history' -exec echo '=== {} ===' \\; -exec cat {} \\; 2>/dev/null" "$COLLECT_DIR/6_logs/bash_history.txt"
 
 
     # ===== 9. 勒索病毒 + 供应链风险检测（v3.0-switch 新增） =====
@@ -1367,7 +1567,7 @@ fk_ir_collect()
         \\( -iname 'README*.txt' -o -iname 'HowToDecrypt*' -o -iname 'DECRYPT*' \\
            -o -iname 'RECOVERY*' -o -iname 'HELP_DECRYPT*' -o -iname 'FILES_ENCRYPTED*' \\
            -o -iname 'RESTORE*.txt' -o -iname 'INFECTED*' -o -iname 'RECOVER_FILES*' \\
-           -o -iname 'HOW_TO_DECRYPT*' \\) 2>/dev/null | head -100" \
+           -o -iname 'HOW_TO_DECRYPT*' \\) 2>/dev/null" \
       "$COLLECT_DIR/7_filesystem/ransom_notes.txt"
 
     # 加密扩展名扫描
@@ -1376,7 +1576,7 @@ fk_ir_collect()
         \\( -iname '*.phobos' -o -iname '*.mallox' -o -iname '*.hunters' -o -iname '*.hunters2' \\
            -o -iname '*.beast' -o -iname '*.medusalocker' -o -iname '*.babyk' -o -iname '*.sorry' \\
            -o -iname '*.hive' -o -iname '*.encrypted' -o -iname '*.locked' -o -iname '*.cry' \\
-           -o -iname '*.onion' -o -iname '*.enc' \\) 2>/dev/null | head -200" \
+           -o -iname '*.onion' -o -iname '*.enc' \\) 2>/dev/null" \
       "$COLLECT_DIR/7_filesystem/encrypted_extensions.txt"
 
     # 第三方远程工具检测
@@ -1385,6 +1585,11 @@ fk_ir_collect()
        echo '=== 端口检测 ==='; ss -tlnp 2>/dev/null | grep -E '5938|7070|2112|2111|4000|590[0-9]' | head -20; \
        echo '=== 安装检测 ==='; which teamviewer anydesk rustdesk vncserver xrdp 2>/dev/null" \
       "$COLLECT_DIR/5_system/remote_tools.txt"
+    _ir_run "security_tooling" \
+      "echo '=== related processes ==='; ps auxww 2>/dev/null | grep -iE 'gophish|adaptix|cobalt|teamserver|tor |obfs4|redsocks|streamlit|qingfeng|robin|openclaw|chat2api|serve[.]js' | grep -v grep; \
+       echo '=== related listeners ==='; ss -lntup 2>/dev/null; \
+       echo '=== retained directories ==='; for d in /opt/gophish /opt/cobaltstrike /opt/cobaltstrike47 /home/ubuntu/AdaptixC2-main /opt/qingfeng-cs /home/ubuntu/robin /root/.openclaw /root/.pm2 /home/ubuntu/ai-ppt-vue-3-vite-tailwindcss; do [ -e \"\$d\" ] && ls -lad \"\$d\" 2>/dev/null; done; true" \
+      "$COLLECT_DIR/5_system/security_tooling.txt"
 
     # 虚拟化/容器环境检测
     _ir_run "vm_check" \
@@ -1397,87 +1602,87 @@ fk_ir_collect()
     # ===== 8. 合并原有输出 =====
     echoe "${_CYAN}[8/9] 合并原有检测结果...${_R}"
     if [ -d "$OUTPUT" ]; then
-        cp -r "$OUTPUT"/* "$COLLECT_DIR/whoamicheck/" 2>/dev/null
+        _ir_step merge "$IR_SHORT" cp -R "$OUTPUT/." "$COLLECT_DIR/whoamicheck/" || :
     fi
 
-    echo "[=== 取证收集完成 $(date) ===]" | tee -a "$_IR_LOG"
+    echo "[=== 取证阶段结束 $(date) ===]" | tee -a "$_IR_LOG"
 }
 
 # --------------------------------------
 #        | IR 打包 |
 # --------------------------------------
 
-fk_irpack()
-{
+_ir_archive() {
+    local src=$1 name=$2 base=$3 final="$3/$2.tar.gz" part="$3/$2.tar.gz.partial"
+    local digest target
+    for target in "$final" "$part" "$final.sha256" "$final.sha256.partial" "$final.status.log"; do
+        if [[ -e $target || -L $target ]]; then echo "同名文件已存在，停止打包: $target" >&2; return 1; fi
+    done
+    # 停止修改包内日志。校验、压缩及哈希共用单独的时限。
+    IR_LOGFILE="$final.status.log"; IR_TIMINGS=''; IR_PHASE=archive
+    IR_DEADLINE=$((SECONDS+IR_PACK))
+    _ir_step archive_create "$IR_PACK" tar -czf "$part" -C "$base" "$name" || return 1
+    [[ -s $part ]] || return 1
+    _ir_step archive_verify "$IR_PACK" tar -tzf "$part" >/dev/null || return 1
+    _ir_step archive_hash "$IR_PACK" sha256sum "$part" > "$final.sha256.partial" || return 1
+    read -r digest _ < "$final.sha256.partial" || return 1
+    [[ $digest =~ ^[[:xdigit:]]{64}$ ]] || return 1
+    printf '%s  %s.tar.gz\n' "$digest" "$name" > "$final.sha256.partial" || return 1
+    mv -n "$part" "$final" && [[ ! -e $part ]] || return 1
+    mv -n "$final.sha256.partial" "$final.sha256" && [[ ! -e $final.sha256.partial ]] || return 1
+    _ir_notice "已验证归档 $final，保留原始目录 $src"
+}
+
+fk_irpack() {
     _print_bar "IR证据打包"
-
-    # 检查 root
-    if [ "$(id -u)" -ne 0 ]; then
-        printf "$_ERR 请使用 root 权限运行 (sudo bash who.sh -q)\n"
-        exit 1
+    if (( EUID != 0 )); then
+        echo "全量采集需要管理员权限，未开始采集。" >&2
+        return 1
     fi
-
-    local IR_DIR_NAME="IR_$(hostname)_$(date +%Y%m%d_%H%M%S)"
-    local IR_COLLECT_DIR="$IR_OUTPUT_DIR/$IR_DIR_NAME"
-    local ARCHIVE_PATH="$IR_OUTPUT_DIR/$IR_ARCHIVE"
-
-    echo "正在创建IR证据目录: $IR_COLLECT_DIR"
-    mkdir -p "$IR_COLLECT_DIR/1_volatile" "$IR_COLLECT_DIR/2_accounts" "$IR_COLLECT_DIR/3_persistence" "$IR_COLLECT_DIR/4_backdoor" "$IR_COLLECT_DIR/5_system" "$IR_COLLECT_DIR/6_logs" "$IR_COLLECT_DIR/7_filesystem" "$IR_COLLECT_DIR/whoamicheck"
-
-    echoe "${_YELLOW}正在执行全量取证收集（按挥发性排序）...${_R}"
-    fk_ir_collect "$IR_COLLECT_DIR"
-
-    # 打包
-    echo "正在打包压缩文件..."
-    tar -czf "$ARCHIVE_PATH" -C "$IR_OUTPUT_DIR" "$IR_DIR_NAME"
-
-    # 验证
-    if [ ! -f "$ARCHIVE_PATH" ] || [ ! -s "$ARCHIVE_PATH" ]; then
-        printf "$_ERR 打包失败！原始证据保留在: $IR_COLLECT_DIR\n"
-        exit 1
+    _ir_init "$1" || return $?
+    umask 077
+    local started_utc node IR_DIR_NAME IR_COLLECT_DIR
+    started_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    node=$(hostname 2>/dev/null) || node=unknown
+    node=${node//[^a-zA-Z0-9._-]/_}
+    if [[ -L $IR_OUTPUT_DIR ]] || ! mkdir -p "$IR_OUTPUT_DIR" 2>/dev/null || [[ ! -O $IR_OUTPUT_DIR ]]; then
+        IR_OUTPUT_DIR=$(mktemp -d /tmp/ir_evidence.XXXXXXXX) || return 1
     fi
-
-    tar -tzf "$ARCHIVE_PATH" > /dev/null 2>&1
-    if [ $? -ne 0 ]; then
-        printf "$_ERR 压缩包损坏！原始证据保留在: $IR_COLLECT_DIR\n"
-        rm -f "$ARCHIVE_PATH"
-        exit 1
+    chmod 700 "$IR_OUTPUT_DIR" || return 1
+    IR_DIR_NAME="IR_${node}_$(date +%Y%m%d_%H%M%S)_$$"
+    IR_COLLECT_DIR="$IR_OUTPUT_DIR/$IR_DIR_NAME"
+    mkdir "$IR_COLLECT_DIR" || return 1
+    IR_LOGFILE="$IR_COLLECT_DIR/collection.log"
+    IR_TIMINGS="$IR_COLLECT_DIR/collection_timing.tsv"
+    printf 'phase\tstep\tstart_s\telapsed_s\tlimit_s\tstatus\texit_code\n' > "$IR_TIMINGS" || return 1
+    printf '原始目录 %s\n进度记录 %s\n' "$IR_COLLECT_DIR" "$IR_TIMINGS"
+    fk_ir_collect "$IR_COLLECT_DIR" || return 1
+    _ir_notice "采集阶段结束：超时或被终止 $IR_TIMEOUTS，主动跳过 $IR_SKIPPED，管道主动截断 $IR_TRUNCATED，其他非零 $IR_OTHER"
+    _ir_step evidence_manifest "$IR_LONG" bash -c 'cd "$1" && find . -type f ! -name collection.log ! -name collection_timing.tsv ! -name IR_metadata.txt ! -name evidence_sha256.txt -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > evidence_sha256.txt' ir-manifest "$IR_COLLECT_DIR" || :
+    _ir_notice "本次耗时最长的 5 项（秒 / 步骤 / 状态）"
+    while read -r elapsed step state; do
+        _ir_notice "  $elapsed s  $step  $state"
+    done < <(LC_ALL=C sort -k4,4nr "$IR_TIMINGS" | awk -F '\t' '$1=="collect" && $6 !~ /skipped/ && ++n<=5 {print $4,$2,$6}')
+    (( IR_TIMING_ERROR == 0 )) || { echo "无法记录进度，请检查磁盘和权限，原始目录已保留。" >&2; return 1; }
+    {
+        printf '主机名: %s\n开始 UTC: %s\n结束 UTC: %s\n版本: %s\n' "$node" "$started_utc" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$VER"
+        printf '模式: %s\n超时或被终止: %s\n主动跳过: %s\n管道主动截断(rc=141): %s\n其他非零: %s\n' "$IR_MODE" "$IR_TIMEOUTS" "$IR_SKIPPED" "$IR_TRUNCATED" "$IR_OTHER"
+        printf '时限仅作为采集保护，未命中、缺少工具和管道截断需复核 collection_timing.tsv。\n'
+    } > "$IR_COLLECT_DIR/IR_metadata.txt" || return 1
+    if ! _ir_archive "$IR_COLLECT_DIR" "$IR_DIR_NAME" "$IR_OUTPUT_DIR"; then
+        echo "打包或校验未完成，保留原始文件和中间文件。原始目录 $IR_COLLECT_DIR" >&2
+        return 1
     fi
-
-    # 完整性校验
-    echo "正在生成完整性校验..."
-    sha256sum "$ARCHIVE_PATH" > "${ARCHIVE_PATH}.sha256"
-    md5sum "$ARCHIVE_PATH" > "${ARCHIVE_PATH}.md5"
-
-    # 元数据
-    cat > "$IR_OUTPUT_DIR/IR_metadata.txt" << METADATA
-IR取证包元数据
-===============
-主机名: $(hostname)
-IP地址: $(hostname -I 2>/dev/null || echo unknown)
-内核: $(uname -r)
-系统: $(grep PRETTY_NAME /etc/os-release 2>/dev/null | cut -d= -f2 | tr -d '"')
-收集时间: $(date '+%Y-%m-%d %H:%M:%S')
-收集者: $(whoami)
-脚本版本: $VER
-文件数: $(find "$IR_COLLECT_DIR" -type f | wc -l)
-总大小: $(du -sh "$IR_COLLECT_DIR" 2>/dev/null | cut -f1)
-SHA256: $(cat "${ARCHIVE_PATH}.sha256")
-MD5: $(cat "${ARCHIVE_PATH}.md5")
-METADATA
-
-    # 验证通过后清理
-    echo "正在清理临时文件..."
-    rm -rf "$IR_COLLECT_DIR"
-
-    printf "\n$_SUC IR证据打包完成！\n"
-    printf "  压缩包: ${_GREEN}$ARCHIVE_PATH${_R}\n"
-    printf "  大小:   ${_GREEN}$(ls -lh "$ARCHIVE_PATH" | awk '{print $5}')${_R}\n"
-    printf "  SHA256: ${_GREEN}${ARCHIVE_PATH}.sha256${_R}\n"
-    printf "  MD5:    ${_GREEN}${ARCHIVE_PATH}.md5${_R}\n"
-    printf "  元数据: ${_GREEN}$IR_OUTPUT_DIR/IR_metadata.txt${_R}\n"
-    echo
-    printf "请将 $ARCHIVE_PATH 上传至分析平台进行自动化分析。\n"
+    printf '压缩包 %s.tar.gz\nSHA256 %s.tar.gz.sha256\n' "$IR_COLLECT_DIR" "$IR_COLLECT_DIR"
+    if (( IR_TIMEOUTS || IR_EXHAUSTED )); then
+        echo "部分采集，压缩包已通过读取校验。请检查 collection_timing.tsv。"
+        return 3
+    fi
+    if (( IR_SKIPPED )); then echo "按快速模式计划跳过 $IR_SKIPPED 项，非全量。"; fi
+    if [[ $IR_MODE == quick ]]; then echo "快速采集仅核验指定软件包及最近 3000 条中的日志匹配，请核对 limited 状态。"; fi
+    if (( IR_OTHER )); then echo "归档已校验，部分命令非零，需查看 collection_timing.tsv。"; fi
+    if (( IR_TRUNCATED )); then echo "归档已校验，有 $IR_TRUNCATED 项管道输出被主动截断，请核对 collection_timing.tsv 中 pipe_closed。"; fi
+    return 0
 }
 
 # --------------------------------------
@@ -1498,23 +1703,7 @@ main()
             -u | --user-device) fk_baseinfo; exit 0 ;;
             -l | --login )      FILE="$2"; shift; fk_userlogin; exit 0 ;;
             -n | --nomal )      fk_baseinfo; fk_history; fk_userinfo; exit 0 ;;
-            -a | --all )
-                fk_portstatus
-                fk_procserv
-                fk_devicestatus
-                fk_baseinfo
-                fk_history
-                fk_userinfo
-                fk_crontab
-                fk_service_startup_enhanced
-                fk_fileinfo
-                fk_filemove
-                fk_filesystem_enhanced
-                fk_backdoor_check
-                fk_auth_enhanced
-                fk_log_analysis_enhanced
-                fk_wsfinder
-                exit 0 ;;
+            -a | --all )        _ir_all "${2:-normal}"; exit $? ;;
             -x | --proc-serv )  fk_procserv; exit 0 ;;
             -p | --port )       fk_portstatus; exit 0 ;;
             -s | --os-status )  fk_devicestatus; exit 0 ;;
@@ -1524,11 +1713,11 @@ main()
             -d | --backdoor )   fk_backdoor_check; exit 0 ;;
             -e | --auth )       fk_auth_enhanced; exit 0 ;;
             -w | --webshell )   WEBSHELL_PATH="$2"; shift; fk_wsfinder; exit 0 ;;
-            -q | --pack )       fk_irpack; exit 0 ;;
+            -q | --pack )       fk_irpack "${2:-normal}"; exit $? ;;
             * )                 printf "$_ERR 未知选项: $1\n\n"; help_cn; exit 1 ;;
         esac
         shift
     done
 }
 
-main "$@"
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi

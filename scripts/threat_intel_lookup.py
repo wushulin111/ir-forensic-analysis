@@ -30,16 +30,10 @@ def _is_placeholder(key: str) -> bool:
 
 
 def load_config() -> dict:
-    """读取情报配置；缺失时回退 example（免费源仍可用），占位符视为未配置"""
-    base = Path(__file__).parent.parent / "config"
-    config_path = base / "threat_intel.json"
+    """缺少正式配置时保持离线。"""
+    config_path = Path(__file__).parent.parent / "config" / "threat_intel.json"
     if not config_path.exists():
-        example = base / "threat_intel.json.example"
-        if example.exists():
-            print("[!] 未找到 config/threat_intel.json，使用 example 模板（仅免费源可用）")
-            config_path = example
-        else:
-            return {"sources": []}
+        return {"sources": [], "offline": True}
     with open(config_path, "r", encoding="utf-8-sig") as f:
         config = json.load(f)
     for source in config.get("sources", []):
@@ -722,6 +716,8 @@ def query_ipinfo(ip: str) -> dict:
 
 
 def _get_enabled_source(source_name: str, config: dict) -> Optional[dict]:
+    if config.get("offline", True):
+        return None
     for s in config.get("sources", []):
         if s.get("name") == source_name and s.get("enabled"):
             return s
@@ -810,7 +806,8 @@ def multi_source_query_ip(ip: str, config: dict) -> dict:
             else:
                 results["ThreatFox_error"] = r.get("error", "")
     # 补充IPinfo基础信息（最后补充，不阻断）
-    results["IPinfo"] = query_ipinfo(ip)
+    if "IPinfo.io" in order and _get_enabled_source("IPinfo.io", config):
+        results["IPinfo"] = query_ipinfo(ip)
     return results
 
 
@@ -969,6 +966,8 @@ def lookup_iocs(iocs: dict, config: dict = None) -> dict:
     
     results = {"ips": {}, "domains": {}, "hashes": {}, "query_summary": []}
     
+    if config.get("offline", True):
+        return dict(results, offline=True)
     # 查IP
     seen_ips = set()
     ip_entries = iocs.get("ips", [])

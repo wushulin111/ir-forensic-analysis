@@ -1,0 +1,5 @@
+﻿TimeUtc,TraceRoot,FileName,FileReference,USN,Reason
+2026-01-03T09:00:00Z,C:\Windows\Temp,a.exe,FRN-0123,500,create
+2026-01-03T09:00:01Z,C:\Windows\Temp,a.exe,FRN-0123,501,rename_old
+2026-01-03T09:00:02Z,C:\Windows\Temp,b.exe,FRN-0123,502,rename_new
+2026-01-03T09:00:03Z,C:\Windows\Temp,b.exe,FRN-0123,503,delete

@@ -6,3 +6,5 @@ openpyxl>=3.1.0
 
 # 可选：scripts/kaspersky_token_manager.py 自动续期需要可见浏览器
 # playwright>=1.40.0
+
+jsonschema>=4.18

@@ -19,7 +19,7 @@
 set -euo pipefail
 
 HOSTNAME=$(hostname -s 2>/dev/null || scutil --get ComputerName 2>/dev/null || echo "mac")
-TIMESTAMP=$(date +%Y%m%d_%H%M%S)
+TIMESTAMP="$(date +%Y%m%d_%H%M%S)_$$"
 BASE="/opt/ir_evidence"
 mkdir -p "$BASE"
 DIR="${BASE}/IR_${HOSTNAME}_${TIMESTAMP}"
@@ -32,7 +32,7 @@ OK="${_GREEN}[OK]${_NC}";WARN="${_YELLOW}[!]${_NC}";ERR="${_RED}[ERR]${_NC}";INF
 
 mkdir -p "$DIR"
 
-log() { local ts=$(date '+%H:%M:%S'); echo -e "  [$ts] $1" | tee -a "$LOG"; }
+ir_record() { local ts=$(date '+%H:%M:%S'); echo -e "  [$ts] $1" | tee -a "$LOG"; }
 # 记录模块完成状态到 manifest
 manifest() {
     local module="$1" status="$2" detail="$3"
@@ -42,10 +42,10 @@ run_cmd() {
     local desc="$1" cmd="$2" outfile="$3"
     echo "=== $desc ===" >> "$outfile"
     if eval "$cmd" >> "$outfile" 2>&1; then
-        log "${OK} $desc"
+        ir_record "${OK} $desc"
         manifest "$desc" "ok" "$outfile"
     else
-        log "${WARN} $desc (部分失败)"
+        ir_record "${WARN} $desc (部分失败)"
         manifest "$desc" "partial" "$outfile"
     fi
 }
@@ -56,10 +56,10 @@ run_sys() {
     if ! eval "$cmd" >> "$outfile" 2>&1; then
         rc=1
         echo "[STDERR/Failed] $desc: 命令执行失败或部分命令无权限" >> "$outfile"
-        log "${WARN} $desc (执行失败/无权限)"
+        ir_record "${WARN} $desc (执行失败/无权限)"
         manifest "$desc" "failed_or_partial" "$outfile"
     else
-        log "${OK} $desc"
+        ir_record "${OK} $desc"
         manifest "$desc" "ok" "$outfile"
     fi
 }
@@ -76,8 +76,8 @@ OS_VER=$(sw_vers -productVersion 2>/dev/null || echo "unknown")
 OS_MAJOR=$(echo "$OS_VER" | cut -d. -f1)
 ROSETTA_PATH=""; [ -d "/Library/Apple/usr/libexec/oah" ] && ROSETTA_PATH="/Library/Apple/usr/libexec/oah"
 
-log "=== macOS IR 采集 v2.1 | $ARCH | macOS $OS_VER ==="
-log "目标: $DIR"
+ir_record "=== macOS IR 采集 v2.1 | $ARCH | macOS $OS_VER ==="
+ir_record "目标: $DIR"
 
 # ===== 1. 系统信息 =====
 W="$DIR/01_SystemInfo"; mkdir -p "$W"
@@ -136,7 +136,7 @@ lsof -i -P -n 2>/dev/null | awk 'NR>1 && $9 ~ /->/ {
     print ip;
 }
 function join(arr,sep,  s,i){ s=""; for(i=1; i in arr; i++) s=(s==""?arr[i]:s sep arr[i]); return s }' | sort | uniq -c | sort -rn | head -20 > "$W/foreign_connections.txt" 2>/dev/null || true
-log "${OK} 外联IP统计完成"
+ir_record "${OK} 外联IP统计完成"
 
 # ===== 3. 进程 =====
 W="$DIR/03_Process"; mkdir -p "$W"
@@ -147,7 +147,7 @@ run_sys "launchctl" "launchctl list" "$W/launchctl_list.txt"
 run_sys "kextstat" "kextstat -l 2>/dev/null || true" "$W/kext_loaded.txt"
 
 # 进程签名验证 (codesign)
-log "${INFO} 正在验证进程签名..."
+ir_record "${INFO} 正在验证进程签名..."
 echo "=== 进程签名验证 ===" > "$W/process_codesign.txt"
 ps -axo pid=,comm= 2>/dev/null | while read -r pid comm; do
     [ -z "$pid" ] && continue
@@ -164,10 +164,10 @@ ps -axo pid=,comm= 2>/dev/null | while read -r pid comm; do
     fi
     echo "PID=$pid PATH=$exe SIG=$sig" >> "$W/process_codesign.txt"
 done 2>/dev/null || true
-log "${OK} 进程签名验证完成"
+ir_record "${OK} 进程签名验证完成"
 
 # 进程路径异常检测
-log "${INFO} 检测异常进程路径..."
+ir_record "${INFO} 检测异常进程路径..."
 echo "=== 进程路径异常检测 ===" > "$W/process_anomalies.txt"
 ps -axo pid=,command= 2>/dev/null | while read -r pid rest; do
     path=$(echo "$rest" | awk '{print $1}')
@@ -177,9 +177,9 @@ ps -axo pid=,command= 2>/dev/null | while read -r pid rest; do
             echo "[SUSPICIOUS_PATH] PID=$pid PATH=$path" >> "$W/process_anomalies.txt" ;;
     esac
 done 2>/dev/null || true
-log "${OK} 进程路径检测完成"
+ir_record "${OK} 进程路径检测完成"
 
-log "${OK} 进程采集完成"
+ir_record "${OK} 进程采集完成"
 
 # ===== 4. 持久化 =====
 W="$DIR/04_Persistence"; mkdir -p "$W"
@@ -230,7 +230,7 @@ run_sys "login-items" "osascript -e 'tell application \"System Events\" to get t
 # Emond (Event Monitor)
 run_sys "emond" "ls -la /etc/emond.d/ 2>/dev/null; cat /etc/emond.d/emond.plist 2>/dev/null || true" "$W/emond.txt"
 
-log "${OK} 持久化完成"
+ir_record "${OK} 持久化完成"
 
 # ===== 5. 账户 =====
 W="$DIR/05_Accounts"; mkdir -p "$W"
@@ -273,7 +273,7 @@ run_sys "who" "who -a" "$W/who.txt"
 run_sys "w" "w" "$W/w_command.txt"
 
 # Sudo 日志
-run_sys "sudo-logs" "cat /var/log/system.log 2>/dev/null | grep -i 'sudo' | tail -100; log show --last 24h --predicate 'process == \"sudo\"' 2>/dev/null | tail -100 || true" "$W/sudo_logs.txt"
+run_sys "sudo-logs" "cat /var/log/system.log 2>/dev/null | grep -i 'sudo' | tail -100; /usr/bin/log show --last 24h --predicate 'process == \"sudo\"' 2>/dev/null | tail -100 || true" "$W/sudo_logs.txt"
 
 # Sudoers (v2.1 补充)
 run_sys "sudoers" "cat /etc/sudoers 2>/dev/null || echo '(无法读取 /etc/sudoers)'; ls -la /etc/sudoers.d/ 2>/dev/null || true; for f in /etc/sudoers.d/*; do [ -f \"\$f\" ] && echo \"--- \$f ---\" && cat \"\$f\" 2>/dev/null; done" "$W/sudoers.txt"
@@ -281,7 +281,7 @@ run_sys "sudoers" "cat /etc/sudoers 2>/dev/null || echo '(无法读取 /etc/sudo
 # Keychain 列表 (v2.1 补充)
 run_sys "keychains" "security list-keychains 2>/dev/null || true; security default-keychain 2>/dev/null || true; security dump-keychain 2>/dev/null | head -50 || true" "$W/keychains.txt"
 
-log "${OK} 账户完成"
+ir_record "${OK} 账户完成"
 
 # ===== 6. 文件系统 =====
 W="$DIR/06_FileSystem"; mkdir -p "$W"
@@ -301,19 +301,19 @@ echo "=== SUID/SGID 文件 ===" > "$W/suid_sgid.txt"
 find / \( -perm -4000 -o -perm -2000 \) -type f 2>/dev/null | grep -v '^/System/\|^/usr/lib/\|^/sbin/\|^/Library/Apple/\|^/usr/bin/\|^/usr/sbin/' | head -50 >> "$W/suid_sgid.txt" || true
 echo "=== 用户下载目录可疑文件 ===" > "$W/downloads_suspicious.txt"
 for u in /Users/*/Downloads; do [ -d "$u" ] && find "$u" -type f \( -name "*.dmg" -o -name "*.pkg" -o -name "*.app" -o -name "*.sh" -o -name "*.command" -o -name "*.py" -o -name "*.pl" \) -mtime -30 2>/dev/null; done | head -100 >> "$W/downloads_suspicious.txt" || true
-log "${OK} 文件系统扫描完成"
+ir_record "${OK} 文件系统扫描完成"
 
 # ===== 7. 日志 =====
 W="$DIR/07_Logs"; mkdir -p "$W"
-run_sys "system-log" "log show --last 1h --predicate 'eventMessage contains \"error\" or eventMessage contains \"fail\"' --style compact 2>/dev/null | head -500 || echo 'log command not available'" "$W/system_log_errors.txt"
-run_sys "auth-log" "log show --last 24h --predicate 'subsystem contains \"com.apple.auth\"' --style compact 2>/dev/null | head -500 || cat /var/log/system.log 2>/dev/null | grep -i 'auth\|ssh\|sudo\|su\|login' | tail -100" "$W/auth_log.txt"
-run_sys "install-log" "log show --last 7d --predicate 'subsystem contains \"install\"' --style compact 2>/dev/null | head -500 || true" "$W/install_log.txt"
+run_sys "system-log" "/usr/bin/log show --last 1h --predicate 'eventMessage contains \"error\" or eventMessage contains \"fail\"' --style compact 2>/dev/null | head -500 || echo 'log command not available'" "$W/system_log_errors.txt"
+run_sys "auth-log" "/usr/bin/log show --last 24h --predicate 'subsystem contains \"com.apple.auth\"' --style compact 2>/dev/null | head -500 || cat /var/log/system.log 2>/dev/null | grep -i 'auth\|ssh\|sudo\|su\|login' | tail -100" "$W/auth_log.txt"
+run_sys "install-log" "/usr/bin/log show --last 7d --predicate 'subsystem contains \"install\"' --style compact 2>/dev/null | head -500 || true" "$W/install_log.txt"
 run_sys "asl" "ls -la /var/log/asl/ 2>/dev/null; for f in /var/log/asl/*; do [ -f \"\$f\" ] && echo \"--- \$f ---\" && cat \"\$f\" 2>/dev/null | strings | grep -i 'error\|fail\|ssh\|sudo' | tail -50; done" "$W/asl_logs.txt"
 run_sys "diagnostics" "ls -la /Library/Logs/DiagnosticReports/ 2>/dev/null | tail -100" "$W/diagnostic_reports.txt"
 run_sys "system-log-full" "cat /var/log/system.log 2>/dev/null | tail -500 || true" "$W/system_log.txt"
 run_sys "install-history" "cat /Library/Receipts/InstallHistory.plist 2>/dev/null | strings | head -500 || true" "$W/install_history.txt"
-run_sys "unified-ssh" "log show --last 7d --predicate 'process == \"sshd\" or process == \"ssh\"' --style compact 2>/dev/null | head -200 || true" "$W/ssh_connections.txt"
-log "${OK} 日志完成"
+run_sys "unified-ssh" "/usr/bin/log show --last 7d --predicate 'process == \"sshd\" or process == \"ssh\"' --style compact 2>/dev/null | head -200 || true" "$W/ssh_connections.txt"
+ir_record "${OK} 日志完成"
 
 # ===== 8. 浏览器记录 =====
 W="$DIR/08_Browser"; mkdir -p "$W"
@@ -362,7 +362,7 @@ done
 # 下载记录 (Quarantine Events)
 run_sys "downloads" "for u in /Users/*; do [ -f \"\$u/Library/Preferences/com.apple.LaunchServices.QuarantineEventsV2\" ] && echo \"=== \$u ===\" && sqlite3 \"\$u/Library/Preferences/com.apple.LaunchServices.QuarantineEventsV2\" 'SELECT datetime(LSQuarantineTimeStamp+978307200,\"unixepoch\"),LSQuarantineDataURLString,LSQuarantineAgentBundleIdentifier FROM LSQuarantineEvent ORDER BY LSQuarantineTimeStamp DESC LIMIT 200' 2>/dev/null; done || true" "$W/quarantine_events.txt"
 
-log "${OK} 浏览器记录完成"
+ir_record "${OK} 浏览器记录完成"
 
 # ===== 9. 安全配置 =====
 W="$DIR/09_Security"; mkdir -p "$W"
@@ -381,7 +381,7 @@ run_sys "tcc" "for u in /Users/*; do [ -f \"\$u/Library/Application Support/com.
 # System Policy / AMFI
 run_sys "amfi" "nvram -p 2>/dev/null | grep amfi || true; csrutil status 2>/dev/null" "$W/amfi_status.txt"
 
-log "${OK} 安全配置完成"
+ir_record "${OK} 安全配置完成"
 
 # ===== 10. 内核与扩展 =====
 W="$DIR/10_Kernel"; mkdir -p "$W"
@@ -393,7 +393,7 @@ echo "=== 第三方内核扩展检测 ===" > "$W/kext_non_apple.txt"
 kextstat 2>/dev/null | grep -v 'com.apple' | while read -r line; do
     echo "[NON-APPLE] $line" >> "$W/kext_non_apple.txt"
 done || true
-log "${OK} 内核扩展完成"
+ir_record "${OK} 内核扩展完成"
 
 # ===== 11. 元数据+哈希链 =====
 W="$DIR/11_Metadata"; mkdir -p "$W"
@@ -406,32 +406,35 @@ IP: ${IP:-unknown}
 OS: macOS $OS_VER
 架构: $ARCH ($([ $IS_ARM -eq 1 ] && echo 'Apple Silicon' || echo 'Intel'))
 Rosetta: $([ -n "$ROSETTA_PATH" ] && echo 'installed' || echo 'not installed')
-采集时间: $(date '+%Y-%m-%d %H:%M:%S')
+采集时间: $(date -u '+%Y-%m-%dT%H:%M:%SZ')
 文件数: $(find "$DIR" -type f | wc -l | tr -d ' ')
 总大小: $(du -sh "$DIR" | cut -f1)
 EOF
-log "${OK} 元数据完成"
+ir_record "${OK} 元数据完成"
 
 # 模块清单 (在哈希前追加统计)
 echo "---" >> "$DIR/manifest.txt"
 echo "模块总数: $(grep -c '|' "$DIR/manifest.txt" 2>/dev/null || echo 0)" >> "$DIR/manifest.txt"
-log "${OK} 模块清单完成"
+ir_record "${OK} 模块清单完成"
 
+LOG="$ARCHIVE.status.log"
 # 哈希链（只保留关键清单摘要，避免逐文件哈希拖慢现场采集）
 TOP_HASH=$(shasum -a 256 "$DIR/manifest.txt" "$DIR/collection_log.txt" 2>/dev/null | shasum -a 256 | cut -d' ' -f1) || TOP_HASH="N/A"
 echo "关键清单哈希: $TOP_HASH" > "$W/top_hash.txt"
 echo "说明: 现场取证以打包 SHA256 为准，不逐文件哈希" >> "$W/top_hash.txt"
-log "${OK} 关键清单哈希: $TOP_HASH"
+ir_record "${OK} 关键清单哈希: $TOP_HASH"
 
 # 打包
 cd "$BASE"
-tar czf "$ARCHIVE" -C "$BASE" "IR_${HOSTNAME}_${TIMESTAMP}" 2>/dev/null
+tar czf "$ARCHIVE.partial" -C "$BASE" "$(basename "$DIR")"
+tar tzf "$ARCHIVE.partial" >/dev/null
+mv "$ARCHIVE.partial" "$ARCHIVE"
 ZIP_HASH=$(shasum -a 256 "$ARCHIVE" | cut -d' ' -f1)
 ZIP_SIZE=$(du -h "$ARCHIVE" | cut -f1)
 echo "$ZIP_HASH  $ARCHIVE" > "${ARCHIVE}.sha256"
-log "${OK} 打包完成: $ARCHIVE ($ZIP_SIZE)"
-log "${OK} SHA256: $ZIP_HASH"
-log "${OK} 包哈希已写入: ${ARCHIVE}.sha256"
+ir_record "${OK} 打包完成: $ARCHIVE ($ZIP_SIZE)"
+ir_record "${OK} SHA256: $ZIP_HASH"
+ir_record "${OK} 包哈希已写入: ${ARCHIVE}.sha256"
 
 echo ""
 echo -e "${_GREEN}========================================${_NC}"

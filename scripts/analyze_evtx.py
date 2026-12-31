@@ -24,6 +24,7 @@ try:
 except Exception:
     pass
 
+SYSMON = {12:"注册表对象",14:"注册表改名",19:"WMI 过滤器",20:"WMI 消费者",21:"WMI 绑定",23:"文件删除并归档",26:"文件删除",1: "进程创建", 3: "网络连接", 5: "进程退出", 7: "模块加载", 11: "文件创建", 13: "注册表变更", 22: "DNS 查询"}
 KEY_EVENTS = {
     4624: "登录成功", 4625: "登录失败", 4634: "注销", 4647: "用户主动注销",
     4648: "显式凭据登录", 4672: "特权登录",
@@ -185,6 +186,7 @@ def parse_evtx(extracted_dir: Path, out_dir: Path | None = None,
             parser = evtx.PyEvtxParser(str(path))
             for record in parser.records_json():
                 if count >= max_records:
+                    summary["errors"].append(f"{path.name} 达到单文件记录上限 {max_records}")
                     break
                 count += 1
                 try:
@@ -198,7 +200,11 @@ def parse_evtx(extracted_dir: Path, out_dir: Path | None = None,
                     event_id = int(_text(event_id).strip() or 0)
                 except ValueError:
                     event_id = 0
-                if event_id not in KEY_EVENTS:
+                channel = _text(system.get("Channel")) or channel
+                event_names = SYSMON if "sysmon" in channel.lower() else KEY_EVENTS
+                if event_id == 104 and channel.lower() != "system":
+                    continue
+                if event_id not in event_names:
                     continue
 
                 data = _event_data(event)
@@ -208,18 +214,28 @@ def parse_evtx(extracted_dir: Path, out_dir: Path | None = None,
                     timestamps.append(ts)
 
                 user = (data.get("TargetUserName") or data.get("SubjectUserName")
-                        or data.get("AccountName") or "")
+                        or data.get("AccountName") or data.get("User") or "")
                 ip = data.get("IpAddress") or data.get("SourceIpAddress") or ""
-                process = data.get("NewProcessName") or data.get("Image") or ""
+                process = data.get("NewProcessName") or data.get("ProcessName") or data.get("Image") or data.get("Application") or ""
                 command = data.get("CommandLine") or data.get("ScriptBlockText") or ""
                 service = data.get("ServiceName") or data.get("TaskName") or ""
                 image_path = data.get("ImagePath") or ""
 
                 row = {
                     "timestamp": ts, "channel": channel, "event_id": event_id,
-                    "event": KEY_EVENTS.get(event_id, str(event_id)),
+                    "event": event_names.get(event_id, str(event_id)),
+                    "source_file": str(path.relative_to(extracted_dir)),
+                    "record_id": _text(system.get("EventRecordID")),
+                    "computer": _text(system.get("Computer")),
+                    "logon_id": (data.get("TargetLogonId") if event_id in (4624, 4634) else data.get("SubjectLogonId")) or data.get("LogonId", ""),
+                    "process_guid": data.get("ProcessGuid", ""), "parent_guid": data.get("ParentProcessGuid", ""),
+                    "pid": data.get("NewProcessId") or data.get("ProcessId", ""),
+                    "parent_pid": data.get("ParentProcessId") or (data.get("ProcessId", "") if event_id == 4688 else ""),
+                    "destination": data.get("DestinationIp") or data.get("DestAddress") or data.get("TargetFilename") or data.get("TargetObject") or data.get("QueryName", ""),
                     "user": user, "ip": "" if ip in ("-", "::1", "127.0.0.1") else ip,
                     "process": process, "command": command[:500],
+                    "logon_type":data.get("LogonType",""),"remote_port":data.get("DestinationPort") or data.get("DestPort",""),
+                    "source_ip":data.get("SourceIp") or data.get("SourceAddress",""),"initiated":data.get("Initiated",""),"direction":data.get("Direction",""),
                     "service": service, "image_path": image_path[:300],
                 }
                 events.append(row)
@@ -237,17 +253,13 @@ def parse_evtx(extracted_dir: Path, out_dir: Path | None = None,
                     moment = _parse_ts(ts)
                     history = failed_events.get((user, row["ip"])) or []
                     if moment and history:
-                        recent = [m for m in history if abs((moment - m).total_seconds()) <= 3600]
+                        recent = [m for m in history if m.tzinfo == moment.tzinfo and 0 <= (moment - m).total_seconds() <= 3600]
                         if len(recent) >= 5:
                             success_after_fail.append(row)
-                if len(events) >= 20000:
-                    break
         except Exception as exc:  # noqa: BLE001
             summary["errors"].append(f"{path.name}: {exc}")
         summary["files"].append({"file": path.name, "channel": channel, "records": count})
         summary["total_records"] += count
-        if len(events) >= 20000:
-            break
 
     # ---------- 检测 ----------
     detections = summary["detections"]
@@ -367,9 +379,11 @@ def parse_evtx(extracted_dir: Path, out_dir: Path | None = None,
     with open(out_dir / "evtx_events.csv", "w", encoding="utf-8-sig", newline="") as fh:
         writer = csv.DictWriter(fh, fieldnames=["timestamp", "channel", "event_id", "event",
                                                 "user", "ip", "process", "command",
-                                                "service", "image_path"])
+                                                "service", "image_path", "source_file", "record_id",
+                                                "computer", "logon_id", "process_guid", "parent_guid",
+                                                "pid", "parent_pid", "destination","logon_type","remote_port","source_ip","initiated","direction"])
         writer.writeheader()
-        for row in events[:20000]:
+        for row in events:
             writer.writerow(row)
     (out_dir / "evtx_summary.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")

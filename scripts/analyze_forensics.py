@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """
-应急响应取证分析主脚本 v2.2
-覆盖 12 维检测：进程 / 持久化 / 账号 / 网络 / Webshell / 注入 / 横向 / 高级对抗 / 仿冒签名 / 打包器 / 勒索 / 浏览器取证
-读取 v5.4 采集包（含白加黑告警、签名清单、勒索扫描结果），输出 Markdown + Schema v2 JSON 摘要。
+应急响应取证分析主脚本 v6.1.1 本地测试，离线分析。
 """
-
+from reconstruction import metadata
+from trial_report import DIMS, generate, score_for
 import os
 import sys
 import json
@@ -28,6 +27,8 @@ except ImportError:
 # 规则库里的正则由人工维护，个别条目可能非法（例如 Windows 路径只写了单个反斜杠）。
 # 直接 re.search 会让整轮分析抛异常退出，这里统一兜底：告警一次后跳过该规则。
 _BAD_PATTERNS = set()
+from evidence_sources import ps_rows, unix_process, identities, family, indicator, UNIX_RULES
+
 _COMPILED = {}
 
 # 命中这些关键字的规则才允许匹配命令行（其余规则只匹配可执行文件路径）
@@ -172,13 +173,18 @@ class TimelineEvent:
 
 
 class ForensicAnalyzer:
-    """取证分析器 v2.1"""
+    """取证分析器 v6.0 preview。调用者须传入独立的分析副本。"""
 
     def __init__(self, extracted_path: str, rules_path: str):
         self.extracted_path = Path(extracted_path)
         self.rules_path = Path(rules_path)
-        self.source_type = "windows" if any(self.extracted_path.rglob("process_tree.csv")) else "linux"
+        self.source_type = "unknown"
         self.txt_contents = {}
+        self.compare_with = None
+        self.override_host = ""
+        self.manifest = {}
+        self.loaded, self.skipped, self.warnings = set(), [], []
+        self.full, self.ran = False, set()
         self.csv_rows = {}
         self.findings = {
             "suspicious_processes": [],
@@ -264,45 +270,51 @@ class ForensicAnalyzer:
         # 统一由 parsers_registry 解析到 _derived/<name>/，再走通用 CSV 加载。
         try:
             from parsers_registry import ensure as ensure_derived
-            ensure_derived(self.extracted_path, quiet=False)
+            self.manifest = ensure_derived(self.extracted_path, force=True, quiet=True)
         except Exception as exc:  # noqa: BLE001
-            print(f"    [-] 派生解析失败：{exc}")
+            self.warnings.append(f"派生解析失败：{exc}")
 
-        for txt_file in self.extracted_path.rglob("*.txt"):
+        for path in sorted(self.extracted_path.rglob("*")):
+            if not path.is_file() or path.suffix.lower() not in {".txt", ".log", ".csv"}:
+                continue
+            rel = str(path.relative_to(self.extracted_path))
+            derived = "_derived" in path.relative_to(self.extracted_path).parts
+            if derived and path.name not in ("evtx_events.csv", "browser_downloads.csv", "prefetch.csv"):
+                continue
             try:
-                with open(txt_file, 'r', encoding='utf-8', errors='ignore') as f:
-                    content = f.read().lstrip('\ufeff')
-                    relative_path = str(txt_file.relative_to(self.extracted_path))
-                    self.txt_contents[relative_path] = content
-            except Exception as e:
-                print(f"    [-] 加载失败 {txt_file}: {e}")
-
-        # Also load .log files
-        for log_file in self.extracted_path.rglob("*.log"):
-            try:
-                with open(log_file, 'r', encoding='utf-8', errors='ignore') as f:
-                    content = f.read().lstrip('\ufeff')
-                    relative_path = str(log_file.relative_to(self.extracted_path))
-                    self.txt_contents[relative_path] = content
-            except Exception as e:
-                print(f"    [-] 加载失败 {log_file}: {e}")
-
-        # CSV 是 v5.3+ 采集器的主要输出格式（tasklist/签名/勒索扫描等），必须解析
-        for csv_file in self.extracted_path.rglob("*.csv"):
-            try:
-                with open(csv_file, 'r', encoding='utf-8-sig', errors='ignore', newline='') as f:
-                    sample = f.read(4096)
-                    f.seek(0)
+                if path.name == "evtx_events.csv" and derived and self.manifest.get("parsers", {}).get("evtx", {}).get("status") not in ("ok", "partial"):
+                    continue
+                with path.open("rb") as stream:
+                    prefix = stream.read(4)
+                enc = "utf-16" if prefix.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+                if path.name.casefold() == "ai_audit.csv":
+                    continue  # 只交给字段白名单解析器
+                if path.suffix.lower() != ".csv":
                     try:
-                        dialect = csv.Sniffer().sniff(sample, delimiters=",;\t")
-                    except csv.Error:
-                        dialect = csv.excel
-                    rows = []
-                    for row in csv.DictReader(f, dialect=dialect):
-                        rows.append({(k or "").strip().lower(): v for k, v in row.items()})
-                self.csv_rows.setdefault(csv_file.name.lower(), []).extend(rows)
-            except Exception as e:
-                print(f"    [-] CSV 解析失败 {csv_file.name}: {e}")
+                        self.txt_contents[rel] = path.read_text(encoding=enc)
+                    except UnicodeDecodeError:
+                        self.txt_contents[rel] = path.read_text(encoding="gb18030")
+                        self.warnings.append(f"{rel} 回退到 GB18030，请核对编码。")
+                else:
+                    with path.open(encoding=enc, newline="") as f:
+                        sample = f.readline()
+                        f.seek(0)
+                        try:
+                            dialect = csv.Sniffer().sniff(sample, delimiters=",;\t")
+                        except csv.Error:
+                            dialect = csv.excel
+                        reader = csv.DictReader(f, dialect=dialect)
+                        rows = []
+                        for row in reader:
+                            item = {(k or "").strip().lower(): v for k, v in row.items() if k}
+                            item.update(_source=rel, _row=reader.line_num)
+                            rows.append(item)
+                        self.csv_rows.setdefault(path.name.lower(), []).extend(rows)
+                if not derived and path.stat().st_size:
+                    self.loaded.add(rel)
+            except (OSError, UnicodeError, csv.Error) as exc:
+                self.skipped.append(rel)
+                self.warnings.append(f"读取失败 {rel} ({type(exc).__name__})")
 
         print(f"[*] 共加载 {len(self.txt_contents)} 个文本文件、"
               f"{sum(len(v) for v in self.csv_rows.values())} 行 CSV"
@@ -422,32 +434,16 @@ class ForensicAnalyzer:
                     self.findings["suspicious_processes"].append(asdict(process))
                     break
 
-        for filename, content in self.txt_contents.items():
-            if 'process' in filename.lower() or 'ps' in filename.lower() or 'tasklist' in filename.lower():
-                lines = content.split('\n')
-
-                for line in lines:
-                    line = line.strip()
-                    if not line or line.startswith('#'):
-                        continue
-
-                    for rule in self.rules["process"]:
-                        pattern = rule.get("pattern", "")
-                        if _safe_search(pattern, line, re.IGNORECASE):
-                            parts = line.split()
-                            process = SuspiciousProcess(
-                                name=parts[0] if len(parts) > 0 else "unknown",
-                                pid=parts[1] if len(parts) > 1 else "0",
-                                path=line,
-                                user=parts[2] if len(parts) > 2 else "unknown",
-                                cmdline=line,
-                                risk_level=rule.get("severity", "high"),
-                                reason=f"{rule.get('name', '未知规则')}: {rule.get('description', '')}",
-                                confidence=rule.get("confidence", 0.7),
-                                mitre_attack=rule.get("mitre_attack", "")
-                            )
-                            self.findings["suspicious_processes"].append(asdict(process))
-                            break
+        for file,text in self.txt_contents.items():
+            for row in ps_rows(file,text):
+                rule=unix_process(row,self.rules["process"],_safe_search)
+                if not rule:continue
+                result=asdict(SuspiciousProcess(name=row["name"],pid=row["pid"],path=row["path"],
+                    user=row["user"],cmdline=row["cmdline"],risk_level=rule.get("severity","medium"),
+                    reason=rule["name"]+" · "+rule.get("description",""),confidence=rule.get("confidence",0.6),
+                    mitre_attack=rule.get("mitre_attack","")))
+                result["evidence"]=f"{file} #{row['row']} · {row['path']}"
+                self.findings["suspicious_processes"].append(result)
 
         # Dedup
         seen = set()
@@ -475,7 +471,10 @@ class ForensicAnalyzer:
         ]
 
         for filename, content in self.txt_contents.items():
-            if any(keyword in filename.lower() for keyword in persistence_keywords):
+            key=Path(filename).name.lower()
+            kind=family(key)
+            if not kind and self.source_type in ('linux','macos'):continue
+            if kind or any(keyword in key for keyword in persistence_keywords):
                 lines = content.split('\n')
                 prev_line = ""
                 for line in lines:
@@ -486,7 +485,7 @@ class ForensicAnalyzer:
                     # 注册表导出是"键名一行、值一行"，规则常要求两者同时出现。
                     # 因此同时用「上一行 + 当前行」的组合去匹配。
                     candidates = [line]
-                    if prev_line:
+                    if prev_line and not kind:
                         candidates.insert(0, f"{prev_line} {line}")
 
                     # 空值/系统默认值/0x0 开关不算持久化
@@ -500,9 +499,12 @@ class ForensicAnalyzer:
 
                     hit = False
                     for rule in self.rules["persistence"]:
+                        if kind:
+                            if rule.get("type")!=kind or not indicator(kind,line):continue
+                        elif rule.get("type") in UNIX_RULES:continue
                         pattern = rule.get("pattern", "")
                         for cand in candidates:
-                            if not _safe_search(pattern, cand, re.IGNORECASE):
+                            if not kind and not _safe_search(pattern, cand, re.IGNORECASE):
                                 continue
                             mech = PersistenceMechanism(
                                 name=(cand.split() or ["unknown"])[0],
@@ -530,7 +532,7 @@ class ForensicAnalyzer:
 
         # Also check startup rules
         for filename, content in self.txt_contents.items():
-            if any(keyword in filename.lower() for keyword in ['startup', 'autorun']):
+            if self.source_type not in ('linux','macos') and not family(filename) and any(keyword in Path(filename).name.lower() for keyword in ['startup', 'autorun']):
                 for rule in self.rules["startup"]:
                     pattern = rule.get("pattern", "")
                     if pattern:
@@ -554,7 +556,7 @@ class ForensicAnalyzer:
         # 不去重会出现 "Winsock NSP 劫持 x12" 这种噪声
         seen, uniq = set(), []
         for m in self.findings["persistence_mechanisms"]:
-            key = (m["type"], m["reason"], m["location"])
+            key = (m["type"], m["reason"], m["location"], m["command"] if m["type"] in UNIX_RULES else "")
             if key not in seen:
                 seen.add(key)
                 uniq.append(m)
@@ -576,36 +578,20 @@ class ForensicAnalyzer:
         """分析异常账号"""
         print("[*] 正在分析账号...")
 
-        for filename, content in self.txt_contents.items():
-            if any(keyword in filename.lower() for keyword in ['user', 'account', 'passwd', 'shadow', 'net user', 'localgroup']):
-                lines = content.split('\n')
-
-                for line in lines:
-                    line = line.strip()
-                    if not line or line.startswith('#'):
-                        continue
-
-                    if ':' in line:
-                        parts = line.split(':')
-                        if len(parts) >= 3:
-                            username = parts[0]
-
-                            for rule in self.rules["account"]:
-                                pattern = rule.get("pattern", "")
-                                if _safe_match(pattern, username, re.IGNORECASE):
-                                    account = AnomalyAccount(
-                                        username=username,
-                                        type="local" if 'passwd' in filename else "unknown",
-                                        privileges=parts[3] if len(parts) > 3 else "unknown",
-                                        created_time="unknown",
-                                        last_login="unknown",
-                                        risk_level=rule.get("severity", "high"),
-                                        reason=f"{rule.get('name', '未知规则')}: {rule.get('description', '')}",
-                                        confidence=rule.get("confidence", 0.7),
-                                        mitre_attack=rule.get("mitre_attack", "")
-                                    )
-                                    self.findings["anomaly_accounts"].append(asdict(account))
-                                    break
+        seen=set()
+        for user,privileges,file,n in identities(self):
+            key=user.casefold() if self.source_type=='windows' else user
+            if key in seen:continue
+            seen.add(key)
+            for rule in self.rules["account"]:
+                if not rule.get('pattern') or not _safe_match(rule['pattern'],user,re.I):continue
+                result=asdict(AnomalyAccount(username=user,type="local",privileges=privileges,
+                    created_time="unknown",last_login="unknown",risk_level=rule.get("severity","medium"),
+                    reason=rule.get("name","账号复核")+" · "+rule.get("description",""),
+                    confidence=rule.get("confidence",0.7),mitre_attack=rule.get("mitre_attack","")))
+                result['evidence']=f"{file} #{n}"
+                self.findings["anomaly_accounts"].append(result)
+                break
 
         print(f"    [+] 发现 {len(self.findings['anomaly_accounts'])} 个异常账号\n")
 
@@ -623,7 +609,8 @@ class ForensicAnalyzer:
         close_wait_counts = {}  # ip -> count
 
         for filename, content in self.txt_contents.items():
-            if any(keyword in filename.lower() for keyword in ['netstat', 'network', 'connection', 'tcp', 'udp', 'tcpvcon']):
+            basename=Path(filename).name.lower()
+            if basename in ('ss.txt','ss_listen.txt') or any(keyword in basename for keyword in ['netstat', 'network', 'connection', 'tcp', 'udp', 'tcpvcon']):
                 lines = content.split('\n')
 
                 for line in lines:
@@ -635,14 +622,14 @@ class ForensicAnalyzer:
                     if 'CLOSE_WAIT' in line:
                         ip_pattern = r'(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}):(\d+)'
                         matches = re.findall(ip_pattern, line)
-                        for ip, port in matches:
+                        for ip, port in matches[1:2]:
                             close_wait_counts[ip] = close_wait_counts.get(ip, 0) + 1
 
                     # Extract IP:port pairs
                     ip_pattern = r'(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}):(\d+)'
                     matches = re.findall(ip_pattern, line)
 
-                    for ip, port in matches:
+                    for ip, port in matches[1:2]:
                         port_num = int(port)
 
                         # 0.0.0.0 / 127.x / :: 是本地监听（例如本机 Redis、代理端口），
@@ -663,9 +650,9 @@ class ForensicAnalyzer:
                                 protocol="TCP",
                                 process="unknown",
                                 connection_type="outbound" if "ESTABLISHED" in line else "unknown",
-                                risk_level="critical",
-                                reason=f"已知恶意端口: {port_num}",
-                                confidence=0.9,
+                                risk_level="medium",
+                                reason=f"需核实端口用途: {port_num}",
+                                confidence=0.5,
                                 mitre_attack=mitre
                             )
                             self.findings["suspicious_ips"].append(asdict(ip_entry))
@@ -933,7 +920,7 @@ class ForensicAnalyzer:
             for r in self._csv(name):
                 rows.append({
                     "name": self._pick(r, "name", "processname", "imagename", "image"),
-                    "path": self._pick(r, "executablepath", "path", "imagepath"),
+                    "path": self._pick(r, "executablepath", "filepath", "path", "imagepath"),
                     "pid": self._pick(r, "processid", "pid"),
                     "cmdline": self._pick(r, "commandline", "cmd"),
                     "source": name,
@@ -965,14 +952,14 @@ class ForensicAnalyzer:
         hit_ips = sorted(t for t in tokens if t in ip_set)
         if hit_ips:
             self.findings["advanced_indicators"].append({
-                "name": f"已知恶意 IP 外联（{len(hit_ips)} 个）",
+                "name": f"材料命中情报 IP（{len(hit_ips)} 个）",
                 "type": "ioc_ip",
                 "evidence": ", ".join(hit_ips[:8]),
-                "risk_level": "critical",
-                "reason": "命中银狐/远控 IOC 库 IP，疑似 C2 外联",
-                "confidence": 0.9,
-                "mitre_attack": "T1071",
-                "tag": "fox_tag",
+                "risk_level": "low",
+                "reason": "仅确认材料提及地址，请核实网络日志和进程归属",
+                "confidence": 0.4,
+                "mitre_attack": "",
+                "tag": "ioc_mention",
             })
             self.ioc_extracted["ips"].extend(hit_ips[:50])
 
@@ -980,14 +967,14 @@ class ForensicAnalyzer:
         hit_domains = sorted(t for t in tokens if t in domain_set)
         if hit_domains:
             self.findings["advanced_indicators"].append({
-                "name": f"已知恶意域名（{len(hit_domains)} 个）",
+                "name": f"材料命中情报域名（{len(hit_domains)} 个）",
                 "type": "ioc_domain",
                 "evidence": ", ".join(hit_domains[:8]),
-                "risk_level": "critical",
-                "reason": "命中银狐 IOC 库的仿冒/钓鱼/C2 域名",
-                "confidence": 0.85,
-                "mitre_attack": "T1071.001",
-                "tag": "fox_tag",
+                "risk_level": "low",
+                "reason": "仅确认材料中出现域名，请核实解析和连接记录",
+                "confidence": 0.4,
+                "mitre_attack": "",
+                "tag": "ioc_mention",
             })
             self.ioc_extracted["domains"].extend(hit_domains[:50])
 
@@ -1063,7 +1050,7 @@ class ForensicAnalyzer:
 
         for r in self._csv("process_authenticode.csv"):
             name = self._pick(r, "processname", "name") or "unknown"
-            path = self._pick(r, "path", "imagepath")
+            path = self._pick(r, "filepath", "path", "imagepath")
             status = self._pick(r, "signaturestatus", "status")
             signer = self._pick(r, "signercn", "signer")
 
@@ -1089,7 +1076,7 @@ class ForensicAnalyzer:
             n = (self._pick(r, "processname", "name") or "").lower()
             if n:
                 auth[n] = (self._pick(r, "signaturestatus", "status"),
-                           self._pick(r, "path", "imagepath"))
+                           self._pick(r, "filepath", "path", "imagepath"))
 
         writable = re.compile(r'\\(appdata|temp|public|programdata|downloads|desktop|users\\public)\\',
                               re.IGNORECASE)
@@ -1193,7 +1180,7 @@ class ForensicAnalyzer:
                    (".dll" in l.lower() or ":\\" in l)]
             if bad:
                 self.findings["silverfox_rmm"].append({
-                    "name": f"LSA 认证包被注入第三方模块（{len(bad)} 个）",
+                    "name": f"LSA 认证包存在待核验的第三方模块（{len(bad)} 个）",
                     "type": "lsa_auth_package",
                     "evidence": "；".join(x.strip()[:80] for x in bad[:3]),
                     "risk_level": "high",
@@ -1304,7 +1291,7 @@ class ForensicAnalyzer:
             summary = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return
-        for det in (summary.get("detections") or [])[:10]:
+        for det in (summary.get("detections") or []):
             severity = str(det.get("severity", "medium")).lower()
             if severity not in ("critical", "high", "medium", "low", "info"):
                 severity = "medium"
@@ -1315,9 +1302,10 @@ class ForensicAnalyzer:
                 "risk_level": severity,
                 "reason": f"事件日志检测项，命中 {det.get('count', 0)} 次",
                 "confidence": 0.85,
-                "mitre_attack": "T1070" if det.get("id") == "log_cleared" else
-                                ("T1110" if det.get("id") in ("brute_force", "success_after_fail")
-                                 else "T1059"),
+                "mitre_attack": {"log_cleared": "T1070.001", "brute_force": "T1110",
+                                 "success_after_fail": "T1110", "account_created": "T1136",
+                                 "admin_group_add": "T1098", "service_install_suspicious": "T1543.003",
+                                 "suspicious_process": "T1059", "powershell_encoded": "T1059.001"}.get(det.get("id"), ""),
                 "tag": "",
             })
 
@@ -1325,12 +1313,10 @@ class ForensicAnalyzer:
     def analyze_artifacts(self):
         from parsers_registry import resolve_dir as _resolve_dir
         summary_path = _resolve_dir(self.extracted_path, "artifacts") / "artifacts_summary.json"
-        if not summary_path.is_file():
-            return
         try:
-            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.is_file() else {}
         except (OSError, ValueError):
-            return
+            summary = {}
 
         tasks = summary.get("tasks") or []
         high_tasks = [t for t in tasks if t.get("risk") == "high"]
@@ -1647,12 +1633,7 @@ class ForensicAnalyzer:
         for name, content in self.txt_contents.items():
             if "vss_shadows" in name.lower():
                 if re.search(r'(no items|未找到|没有找到|错误|error)', content, re.IGNORECASE) or not content.strip():
-                    self.findings["ransomware_indicators"].append({
-                        "family": "", "evidence": name, "files": 0,
-                        "risk_level": "high",
-                        "reason": "未取到卷影副本，存在被删除或服务被停用的可能",
-                        "confidence": 0.6, "mitre_attack": "T1490",
-                    })
+                    self.warnings.append("未取到卷影副本，核对采集结果和备份策略。仅此现象不能确认存在勒索活动。")
                 break
 
         print(f"    [+] 发现 {len(self.findings['ransomware_indicators'])} 个勒索特征\n")
@@ -1660,7 +1641,7 @@ class ForensicAnalyzer:
     def _add_timeline_event(self, phase: str, description: str, mitre_attack: str, confidence: str, source: str, timestamp: str = ""):
         """添加时间线事件"""
         event = TimelineEvent(
-            timestamp=timestamp or datetime.now().isoformat(),
+            timestamp=timestamp or None,
             phase=phase,
             description=description,
             mitre_attack=mitre_attack,
@@ -1670,45 +1651,7 @@ class ForensicAnalyzer:
         self.timeline.append(asdict(event))
 
     def _calculate_threat_score(self) -> tuple:
-        """计算威胁评分"""
-        weights = {
-            "suspicious_processes": 3,
-            "persistence_mechanisms": 3,
-            "anomaly_accounts": 2,
-            "suspicious_ips": 4,
-            "webshell_traces": 3,
-            "injection_indicators": 4,
-            "lateral_movement": 3,
-            "advanced_indicators": 4,
-            "signature_anomalies": 3,
-            "packer_indicators": 3,
-            "ransomware_indicators": 4
-        }
-
-        severity_multiplier = {"critical": 3, "high": 2, "medium": 1, "low": 0.5}
-
-        # 每个维度只取"最高严重级别"计分。
-        # 早期实现是逐条累加，同一维度（例如 40 个 AppData 进程）会把分数刷到几百，
-        # 让评分失去区分度；IR 判断关心的是"这个维度有没有到 High/Critical"。
-        total_score = 0
-        for category, weight in weights.items():
-            items = self.findings.get(category) or []
-            if not items:
-                continue
-            best = 1
-            for item in items:
-                severity = str(item.get("risk_level", "medium")).lower()
-                best = max(best, severity_multiplier.get(severity, 1))
-            total_score += weight * best
-
-        if total_score >= 25:
-            return total_score, "🔴 危急", "立即隔离，全量排查"
-        elif total_score >= 15:
-            return total_score, "🟠 高危", "优先处置，限制网络"
-        elif total_score >= 5:
-            return total_score, "🟡 中危", "调查确认，针对性处理"
-        else:
-            return total_score, "🟢 低危", "记录观察，持续监控"
+        return score_for(self)
 
     def _generate_attack_heatmap(self) -> dict:
         """生成MITRE ATT&CK热力图数据"""
@@ -1742,23 +1685,7 @@ class ForensicAnalyzer:
         """按 REPORT_CONTRACT.md 的 Schema v2 生成机器可读摘要"""
         level_map = {"🔴 危急": "critical", "🟠 高危": "high", "🟡 中危": "medium", "🟢 低危": "low"}
         rank = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0, "none": 0}
-        dim_map = {
-            "suspicious_processes": "process",
-            "persistence_mechanisms": "persistence",
-            "anomaly_accounts": "account",
-            "suspicious_ips": "network",
-            "webshell_traces": "webshell",
-            "injection_indicators": "injection",
-            "lateral_movement": "lateral",
-            "advanced_indicators": "advanced",
-            "signature_anomalies": "signature",
-            "packer_indicators": "packer",
-            "ransomware_indicators": "ransomware",
-            "browser_traces": "browser",
-            "artifact_traces": "artifact",
-            "evtx_traces": "evtx",
-            "silverfox_rmm": "silverfox",
-        }
+        dim_map = {k: v[0] for k, v in DIMS.items()}
         findings = []
         actions = {"critical": [], "high": [], "medium": [], "low": []}
         max_sev = "none"
@@ -1768,13 +1695,14 @@ class ForensicAnalyzer:
                 if sev not in rank:
                     sev = "medium"
                 title = (item.get("name") or item.get("process") or item.get("family")
-                         or item.get("type") or key)
+                         or item.get("username") or item.get("ip") or item.get("file_path") or item.get("process_name") or item.get("type") or key)
                 detail = item.get("reason") or item.get("evidence") or ""
                 findings.append({
                     "id": f"F{len(findings) + 1:03d}",
                     "dimension": dim,
                     "severity": sev,
-                    "confidence": "high" if float(item.get("confidence", 0.7)) >= 0.85 else "medium",
+                    "confidence": "high" if float(item.get("confidence", 0.7)) >= 0.85 else ("medium" if float(item.get("confidence", 0.7)) >= 0.5 else "low"),
+                    "evidence": str(item.get("evidence") or item.get("path") or item.get("location") or "")[:500],
                     "title": str(title)[:120],
                     "detail": str(detail)[:300],
                     "attck_ids": (
@@ -1783,7 +1711,7 @@ class ForensicAnalyzer:
                         else ([item["mitre_attack"]] if item.get("mitre_attack") else [])
                     ),
                     "tags": [item["tag"]] if item.get("tag") else [],
-                    "ioc": [str(item.get("evidence", ""))[:120]] if item.get("evidence") else [],
+                    "ioc": [str(item["ip"])] if item.get("ip") and item.get("connection_type") != "config" else [],
                 })
                 if rank[sev] > rank[max_sev]:
                     max_sev = sev
@@ -1791,7 +1719,7 @@ class ForensicAnalyzer:
                     actions[sev].append(str(title)[:100])
 
         def _conf(c):
-            return {"H": "high", "M": "medium", "L": "low"}.get(str(c).upper(), "medium")
+            return {"H": "high", "L": "low", "LOW": "low", "HIGH": "high"}.get(str(c).upper(), "medium")
 
         return {
             "schema": "ir-forensic-analysis-report-v2",
@@ -1807,8 +1735,9 @@ class ForensicAnalyzer:
                 "threat_score": score,
                 "threat_level": level_map.get(level, "low"),
                 "max_severity": max_sev,
-                "has_c2": bool(self.findings["suspicious_ips"] or self.findings["advanced_indicators"]),
-                "has_backdoor": bool(self.findings["persistence_mechanisms"] or self.findings["webshell_traces"]),
+                "has_c2": any(item.get("confirmed_c2") is True for rows in self.findings.values() for item in rows),
+                "c2_status": "unconfirmed",
+                "has_backdoor": any(item.get("confirmed_backdoor") is True for rows in self.findings.values() for item in rows),
                 "has_persistence": bool(self.findings["persistence_mechanisms"]),
                 "has_lateral": bool(self.findings["lateral_movement"]),
                 "has_ransomware": bool(self.findings["ransomware_indicators"]),
@@ -1824,23 +1753,20 @@ class ForensicAnalyzer:
             },
             "timeline": [
                 {
-                    "phase": e.get("phase", ""),
+                    "phase": {"持久化": "persistence", "初始访问": "initial_access", "执行": "execution", "横向移动": "lateral_movement"}.get(e.get("phase"), e.get("phase", "")),
+                    "timestamp": e.get("timestamp") or None,
+                    "source": e.get("source", ""),
                     "event": e.get("description", ""),
-                    "attck_id": e.get("mitre_attack", ""),
+                    "attck_id": str(e.get("mitre_attack") or ""),
                     "confidence": _conf(e.get("confidence")),
                 }
                 for e in self.timeline
             ],
-            "coverage": {
-                "total_files": total_files,
-                "analyzed_files": analyzed,
-                "skipped_files": [],
-                "dimensions_complete": list(dim_map.values()),
-            },
+            "coverage": {},
             "config_risks": [],
             "actions": actions,
             "self_check": {
-                "all_dimensions_covered": True,
+                "all_dimensions_covered": False,
                 "all_critical_have_attck": all(
                     f["attck_ids"] for f in findings if f["severity"] == "critical"
                 ),
@@ -1848,391 +1774,13 @@ class ForensicAnalyzer:
                 "ioc_extracted": True,
                 "timeline_built": True,
                 "coverage_table_filled": True,
-                "json_fields_valid": True,
+                "json_fields_valid": False,
                 "config_risks_listed": True,
             },
         }
 
-    def _normalize_findings(self):
-        """报告模板按维度取字段（command/username/ip/...）。派生解析器的发现
-        不带这些字段，统一在这里补默认值，避免渲染时 KeyError。"""
-        defaults = {
-            "command": None, "username": None, "privileges": "-", "ip": None,
-            "port": "-", "protocol": "-", "connection_type": "config",
-            "process": None, "family": None, "technique": "-", "path": "-",
-            "confidence": "-",
-            "description": "-",
-            "dest_ip": "-",
-            "dest_port": "-",
-            "evidence": "-",
-            "file_path": "-",
-            "files": "-",
-            "location": "-",
-            "mitre_attack": "-",
-            "name": "-",
-            "packer": "-",
-            "phase": "-",
-            "pid": "-",
-            "process_name": "-",
-            "reason": "-",
-            "risk_level": "-",
-            "signature_status": "-",
-            "signatures": "-",
-            "signer": "-",
-            "source_ip": "-",
-            "type": "-",
-        }
-        for bucket in self.findings.values():
-            for item in bucket:
-                label = (item.get("name") or item.get("type") or "-")
-                for key, value in defaults.items():
-                    if key in item and item[key] not in (None, ""):
-                        continue
-                    if key in ("command", "process", "family", "ip", "username"):
-                        item[key] = item.get(key) or label
-                    else:
-                        item.setdefault(key, value if value is not None else "-")
-
     def generate_report(self, output_dir: str):
-        """生成应急报告"""
-        self._normalize_findings()
-        print("[*] 正在生成应急报告...")
-
-        output_path = Path(output_dir)
-        output_path.mkdir(parents=True, exist_ok=True)
-
-        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        threat_score, threat_level, threat_action = self._calculate_threat_score()
-
-        # 威胁情报关联查询
-        threat_intel_md = ""
-        if THREAT_INTEL_AVAILABLE and self.ioc_extracted:
-            print("[*] 正在查询威胁情报...")
-            try:
-                from threat_intel_lookup import format_threat_intel
-                intel_results = lookup_iocs(self.ioc_extracted)
-                if intel_results and "error" not in intel_results:
-                    threat_intel_md = format_threat_intel(intel_results)
-                    print(f"    [情报] IP查询: {len(intel_results.get('ips', {}))} 个, "
-                          f"域名查询: {len(intel_results.get('domains', {}))} 个")
-                else:
-                    threat_intel_md = f"\n> ⚠️ 威胁情报查询: {intel_results.get('error', '未知错误')}\n"
-            except Exception as e:
-                threat_intel_md = f"\n> ⚠️ 威胁情报查询异常: {e}\n"
-                print(f"    [情报] 查询异常: {e}")
-
-        report_md = f"""# 应急响应分析报告
-
-## 基本信息
-
-| 项目 | 内容 |
-|------|------|
-| 分析时间 | {timestamp} |
-| 取证路径 | {self.extracted_path} |
-| 威胁等级 | {threat_level} (评分: {threat_score}) |
-| 建议措施 | {threat_action} |
-| 分析文件数 | {len(self.txt_contents)} |
-
-## 摘要统计
-
-| 检测项 | 发现数量 | 风险等级 |
-|--------|----------|----------|
-| 可疑进程 | {len(self.findings['suspicious_processes'])} | {'🔴' if len(self.findings['suspicious_processes']) > 0 else '🟢'} |
-| 持久化机制 | {len(self.findings['persistence_mechanisms'])} | {'🔴' if len(self.findings['persistence_mechanisms']) > 0 else '🟢'} |
-| 异常账号 | {len(self.findings['anomaly_accounts'])} | {'🔴' if len(self.findings['anomaly_accounts']) > 0 else '🟢'} |
-| 可疑外联IP | {len(self.findings['suspicious_ips'])} | {'🔴' if len(self.findings['suspicious_ips']) > 0 else '🟢'} |
-| Webshell痕迹 | {len(self.findings['webshell_traces'])} | {'🔴' if len(self.findings['webshell_traces']) > 0 else '🟢'} |
-| 内存注入指标 | {len(self.findings['injection_indicators'])} | {'🔴' if len(self.findings['injection_indicators']) > 0 else '🟢'} |
-| 横向移动痕迹 | {len(self.findings['lateral_movement'])} | {'🔴' if len(self.findings['lateral_movement']) > 0 else '🟢'} |
-| 高级对抗(银狐/远控) | {len(self.findings['advanced_indicators'])} | {'🔴' if len(self.findings['advanced_indicators']) > 0 else '🟢'} |
-| 仿冒/签名异常 | {len(self.findings['signature_anomalies'])} | {'🔴' if len(self.findings['signature_anomalies']) > 0 else '🟢'} |
-| 打包器线索 | {len(self.findings['packer_indicators'])} | {'🟡' if len(self.findings['packer_indicators']) > 0 else '🟢'} |
-| 勒索特征 | {len(self.findings['ransomware_indicators'])} | {'🔴' if len(self.findings['ransomware_indicators']) > 0 else '🟢'} |
-
-## 详细发现
-
-### 1. 可疑进程 ({len(self.findings['suspicious_processes'])}个)
-
-"""
-        if self.findings['suspicious_processes']:
-            report_md += "| 进程名 | PID | 路径 | 风险等级 | ATT&CK | 说明 |\n"
-            report_md += "|--------|-----|------|----------|--------|------|\n"
-            for p in self.findings['suspicious_processes'][:20]:
-                report_md += f"| {p['name']} | {p['pid']} | {p['path'][:50]}... | {p['risk_level']} | {p.get('mitre_attack', '-')} | {p['reason']} |\n"
-        else:
-            report_md += "✅ 未发现可疑进程\n"
-
-        report_md += f"\n### 2. 持久化机制 ({len(self.findings['persistence_mechanisms'])}个)\n\n"
-        if self.findings['persistence_mechanisms']:
-            report_md += "| 名称 | 类型 | 位置 | 风险等级 | ATT&CK | 说明 |\n"
-            report_md += "|------|------|------|----------|--------|------|\n"
-            for p in self.findings['persistence_mechanisms'][:20]:
-                cmd = p['command'][:40] + "..." if len(p['command']) > 40 else p['command']
-                report_md += f"| {p['name']} | {p['type']} | {p['location']} | {p['risk_level']} | {p.get('mitre_attack', '-')} | {p['reason']} |\n"
-        else:
-            report_md += "✅ 未发现持久化机制\n"
-
-        report_md += f"\n### 3. 异常账号 ({len(self.findings['anomaly_accounts'])}个)\n\n"
-        if self.findings['anomaly_accounts']:
-            report_md += "| 用户名 | 类型 | 权限 | 风险等级 | ATT&CK | 说明 |\n"
-            report_md += "|--------|------|------|----------|--------|------|\n"
-            for a in self.findings['anomaly_accounts'][:20]:
-                report_md += (f"| {a.get('username') or a.get('name') or '-'} | {a.get('type', '-')} | "
-                  f"{a.get('privileges', '-')} | {a.get('risk_level', '-')} | "
-                  f"{a.get('mitre_attack', '-')} | {a.get('reason', '')} |\n")
-        else:
-            report_md += "✅ 未发现异常账号\n"
-
-        report_md += f"\n### 4. 可疑外联IP ({len(self.findings['suspicious_ips'])}个)\n\n"
-        if self.findings['suspicious_ips']:
-            report_md += "| IP地址 | 端口 | 协议 | 类型 | 风险等级 | ATT&CK | 说明 |\n"
-            report_md += "|--------|------|------|------|----------|--------|------|\n"
-            for ip in self.findings['suspicious_ips'][:30]:
-                report_md += (f"| {ip.get('ip') or ip.get('name') or '-'} | {ip.get('port', '-')} | "
-                  f"{ip.get('protocol', '-')} | {ip.get('connection_type', 'config')} | "
-                  f"{ip.get('risk_level', '-')} | {ip.get('mitre_attack', '-')} | "
-                  f"{ip.get('reason', '')} |\n")
-        else:
-            report_md += "✅ 未发现可疑外联\n"
-
-        report_md += f"\n### 5. Webshell痕迹 ({len(self.findings['webshell_traces'])}个)\n\n"
-        if self.findings['webshell_traces']:
-            report_md += "| 文件路径 | 特征数 | 风险等级 | ATT&CK | 说明 |\n"
-            report_md += "|----------|--------|----------|--------|------|\n"
-            for w in self.findings['webshell_traces'][:20]:
-                report_md += f"| {w['file_path']} | {len(w['signatures'])} | {w['risk_level']} | {w.get('mitre_attack', '-')} | {w['reason']} |\n"
-        else:
-            report_md += "✅ 未发现Webshell痕迹\n"
-
-        report_md += f"\n### 6. 内存注入指标 ({len(self.findings['injection_indicators'])}个)\n\n"
-        if self.findings['injection_indicators']:
-            report_md += "| 进程 | PID | 类型 | 风险等级 | ATT&CK | 说明 |\n"
-            report_md += "|------|-----|------|----------|--------|------|\n"
-            for i in self.findings['injection_indicators'][:20]:
-                report_md += f"| {i['process_name']} | {i['pid']} | {i['type']} | {i['risk_level']} | {i.get('mitre_attack', '-')} | {i['reason']} |\n"
-        else:
-            report_md += "✅ 未发现内存注入指标\n"
-
-        report_md += f"\n### 7. 横向移动痕迹 ({len(self.findings['lateral_movement'])}个)\n\n"
-        if self.findings['lateral_movement']:
-            report_md += "| 源IP | 目标IP | 端口 | 类型 | 风险等级 | ATT&CK | 说明 |\n"
-            report_md += "|------|--------|------|------|----------|--------|------|\n"
-            for lm in self.findings['lateral_movement'][:20]:
-                report_md += f"| {lm['source_ip']} | {lm['dest_ip']} | {lm['dest_port']} | {lm['type']} | {lm['risk_level']} | {lm.get('mitre_attack', '-')} | {lm['reason']} |\n"
-        else:
-            report_md += "✅ 未发现横向移动痕迹\n"
-
-        # ---------- 维度8：高级对抗 ----------
-        adv = self.findings['advanced_indicators']
-        report_md += f"\n### 8. 高级对抗（银狐/远控） ({len(adv)}个)\n\n"
-        if adv:
-            report_md += "| 类型 | 证据 | 标签 | 风险等级 | ATT&CK | 说明 |\n"
-            report_md += "|------|------|------|----------|--------|------|\n"
-            for a in adv[:20]:
-                report_md += (f"| {a['type']} | {a['evidence'][:60]} | {a.get('tag','-')} | "
-                              f"{a['risk_level']} | {a.get('mitre_attack','-')} | {a['reason']} |\n")
-        else:
-            report_md += "✅ 未发现高级对抗指标\n"
-
-        # ---------- 维度9：仿冒 + 签名 ----------
-        sig = self.findings['signature_anomalies']
-        report_md += f"\n### 9. 进程名仿冒 + 数字签名 ({len(sig)}个)\n\n"
-        if sig:
-            report_md += "| 进程 | 路径 | 签名状态 | 签者 | 风险等级 | 说明 |\n"
-            report_md += "|------|------|----------|------|----------|------|\n"
-            for s in sig[:20]:
-                report_md += (f"| {s['process']} | {(s['path'] or '-')[:45]} | {s['signature_status'] or '-'} | "
-                              f"{(s['signer'] or '-')[:28]} | {s['risk_level']} | {s['reason']} |\n")
-        else:
-            report_md += "✅ 未发现签名或仿冒异常\n"
-
-        # ---------- 维度10：打包器 ----------
-        pk = self.findings['packer_indicators']
-        report_md += f"\n### 10. 打包器/多阶段载荷 ({len(pk)}个)\n\n"
-        if pk:
-            report_md += "| 进程 | 打包器 | 证据 | 风险等级 | ATT&CK | 说明 |\n"
-            report_md += "|------|--------|------|----------|--------|------|\n"
-            for p in pk[:20]:
-                report_md += (f"| {p['process']} | {p['packer']} | {(p['evidence'] or '-')[:50]} | "
-                              f"{p['risk_level']} | {p.get('mitre_attack','-')} | {p['reason']} |\n")
-        else:
-            report_md += "✅ 未发现打包器特征\n"
-
-        # ---------- 维度11：勒索 ----------
-        rw = self.findings['ransomware_indicators']
-        report_md += f"\n### 11. 供应链/勒索 ({len(rw)}个)\n\n"
-        if rw:
-            report_md += "| 家族 | 证据 | 文件数 | 风险等级 | ATT&CK | 说明 |\n"
-            report_md += "|------|------|--------|----------|--------|------|\n"
-            for r in rw[:20]:
-                report_md += (f"| {r['family'] or '-'} | {(r['evidence'] or '-')[:45]} | {r['files']} | "
-                              f"{r['risk_level']} | {', '.join(r['mitre_attack']) if isinstance(r.get('mitre_attack'), list) else r.get('mitre_attack','-')} | {r['reason']} |\n")
-        else:
-            report_md += "✅ 未发现勒索特征\n"
-
-        # MITRE ATT&CK Heatmap
-        heatmap = self._generate_attack_heatmap()
-        if heatmap:
-            report_md += "\n## MITRE ATT&CK 映射\n\n"
-            report_md += "| 技术ID | 命中次数 |\n"
-            report_md += "|--------|----------|\n"
-            for tid, count in sorted(heatmap.items(), key=lambda x: -x[1]):
-                report_md += f"| {tid} | {count} |\n"
-
-        # Timeline
-        if self.timeline:
-            report_md += "\n## 攻击时间线\n\n"
-            report_md += "| 阶段 | 描述 | ATT&CK | 置信度 |\n"
-            report_md += "|------|------|--------|--------|\n"
-            for event in self.timeline:
-                report_md += f"| {event['phase']} | {event['description']} | {event['mitre_attack']} | {event['confidence']} |\n"
-
-        # Recommendations
-        report_md += f"""
-## 处置建议
-
-### 紧急措施（立即执行）
-"""
-        # 动态编号，避免条目缺失时出现 "1. 3. 5." 的断号
-        step = [0]
-
-        def _next_step(title: str, lines: list) -> str:
-            step[0] += 1
-            return f"\n{step[0]}. **{title}**\n" + "".join(f"   - {x}\n" for x in lines)
-
-        if self.findings['suspicious_processes']:
-            report_md += f"{step[0] + 1}. **隔离并处置可疑进程（先保存内存、进程树和网络证据）**\n"
-            step[0] += 1
-            for p in self.findings['suspicious_processes'][:5]:
-                if self.source_type == "windows":
-                    report_md += f"   - 复核后执行 `Stop-Process -Id {p['pid']} -Force`  # {p['name']}\n"
-                else:
-                    report_md += f"   - 复核后执行 `kill -9 {p['pid']}`  # {p['name']}\n"
-
-        if self.findings['persistence_mechanisms']:
-            report_md += _next_step("清除持久化机制", [
-                "检查并清理注册表 Run/RunOnce 键",
-                "删除可疑计划任务",
-                "清理启动文件夹",
-                "检查 WMI 事件订阅",
-            ])
-
-        if self.findings['injection_indicators']:
-            report_md += _next_step("处理内存注入", [
-                "立即终止注入进程",
-                "对进程内存进行取证保存",
-                "检查是否存在无文件恶意软件",
-            ])
-
-        if self.findings['lateral_movement']:
-            report_md += _next_step("阻断横向移动", [
-                "隔离受影响网段",
-                "封禁横向移动源 IP",
-                "重置可能泄露的凭据",
-            ])
-
-        if self.findings['suspicious_ips']:
-            report_md += _next_step("网络隔离", [
-                "封禁可疑外联 IP",
-                "检查防火墙规则",
-            ])
-
-        if self.findings['ransomware_indicators']:
-            report_md += _next_step("勒索应急（最高优先级）", [
-                "立即隔离主机，禁止继续写入（避免二次加密）",
-                "保留加密样本、勒索信与卷影状态证据后再处置",
-                "确认备份可用性，切勿直接支付",
-            ])
-
-        report_md += """
-### 后续调查
-- [ ] 分析恶意样本
-- [ ] 检查日志文件寻找入侵入口
-- [ ] 扫描其他受影响主机
-- [ ] 更新安全策略
-- [ ] 将IOC导入威胁情报平台
-
-### 加固建议
-- 及时更新系统补丁
-- 部署EDR/XDR安全软件
-- 启用进程白名单
-- 加强网络访问控制
-- 定期备份重要数据
-- 部署网络流量分析(NTA)
-- 实施最小权限原则
-
----
-*报告由应急响应取证分析工具 v2.2 自动生成*
-"""
-
-        # 追加威胁情报关联结果
-        if threat_intel_md:
-            report_md += threat_intel_md
-
-        # ---------- 覆盖率 ----------
-        total_files = sum(1 for p in self.extracted_path.rglob("*") if p.is_file())
-        analyzed = len(self.txt_contents) + len(self.csv_rows)
-        report_md += "\n## 分析覆盖率\n\n| 项目 | 数值 |\n|------|------|\n"
-        report_md += f"| 取证包文件总数 | {total_files} |\n"
-        report_md += f"| 已解析文本文件 | {len(self.txt_contents)} |\n"
-        report_md += f"| 已解析 CSV 表 | {len(self.csv_rows)} |\n"
-        report_md += "| 完成维度 | 11/11（含高级对抗/仿冒签名/打包器/勒索） |\n"
-
-        # ---------- 机器可读摘要（Schema v2） ----------
-        summary = self._build_summary(threat_score, threat_level, total_files, analyzed)
-        report_md += "\n## 机器可读摘要（Schema v2）\n\n```json\n"
-        report_md += json.dumps(summary, ensure_ascii=False, indent=2)
-        report_md += "\n```\n"
-
-        report_file = output_path / "incident_report.md"
-        with open(report_file, 'w', encoding='utf-8') as f:
-            f.write(report_md)
-        print(f"    [+] Markdown报告已保存: {report_file}")
-
-        # Save JSON findings
-        json_files = {
-            "suspicious_processes.json": self.findings["suspicious_processes"],
-            "persistence_mechanisms.json": self.findings["persistence_mechanisms"],
-            "anomaly_accounts.json": self.findings["anomaly_accounts"],
-            "suspicious_ips.json": self.findings["suspicious_ips"],
-            "webshell_traces.json": self.findings["webshell_traces"],
-            "injection_indicators.json": self.findings["injection_indicators"],
-            "lateral_movement.json": self.findings["lateral_movement"],
-            "advanced_indicators.json": self.findings["advanced_indicators"],
-            "signature_anomalies.json": self.findings["signature_anomalies"],
-            "packer_indicators.json": self.findings["packer_indicators"],
-            "ransomware_indicators.json": self.findings["ransomware_indicators"],
-            "report_summary.json": summary,
-        }
-
-        for filename, data in json_files.items():
-            filepath = output_path / filename
-            with open(filepath, 'w', encoding='utf-8') as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
-            print(f"    [+] {filename} 已保存")
-
-        # Save ATT&CK heatmap
-        heatmap_file = output_path / "attack_heatmap.json"
-        with open(heatmap_file, 'w', encoding='utf-8') as f:
-            json.dump(heatmap, f, ensure_ascii=False, indent=2)
-        print(f"    [+] attack_heatmap.json 已保存")
-
-        # Save timeline
-        timeline_file = output_path / "timeline.csv"
-        if self.timeline:
-            with open(timeline_file, 'w', encoding='utf-8', newline='') as f:
-                writer = csv.DictWriter(f, fieldnames=["timestamp", "phase", "description", "mitre_attack", "confidence", "source"])
-                writer.writeheader()
-                writer.writerows(self.timeline)
-            print(f"    [+] timeline.csv 已保存")
-
-        # Save IOC
-        ioc_file = output_path / "ioc_extracted.json"
-        with open(ioc_file, 'w', encoding='utf-8') as f:
-            json.dump(self.ioc_extracted, f, ensure_ascii=False, indent=2)
-        print(f"    [+] ioc_extracted.json 已保存")
-
-        print()
+        generate(self, output_dir)
 
     def update_rules(self):
         """更新经验规则库"""
@@ -2318,81 +1866,56 @@ class ForensicAnalyzer:
     def run_full_analysis(self, output_dir: str, only: str = None, update_rules: bool = False):
         """运行完整分析"""
         print("=" * 60)
-        print("应急响应取证分析 v2.2")
+        print("应急响应取证分析 v6.1.1 本地测试")
         print("=" * 60)
         print()
 
         self.load_all_txt_files()
 
-        if only:
-            categories = [c.strip() for c in only.split(',')]
-            analysis_map = {
-                "processes": self.analyze_processes,
-                "persistence": self.analyze_persistence,
-                "accounts": self.analyze_accounts,
-                "ips": self.analyze_network,
-                "webshell": self.analyze_webshell,
-                "injection": self.analyze_injection,
-                "lateral": self.analyze_lateral_movement,
-                "advanced": self.analyze_advanced,
-                "signature": self.analyze_signature,
-                "packer": self.analyze_packer,
-                "ransomware": self.analyze_ransomware,
-                "browser": self.analyze_browser,
-                "artifact": self.analyze_artifacts,
-                "evtx": self.analyze_evtx,
-                "silverfox": self.analyze_silverfox_rmm,
-                "config": self.analyze_security_config
-            }
-            for cat in categories:
-                if cat in analysis_map:
-                    analysis_map[cat]()
-        else:
-            self.analyze_processes()
-            self.analyze_persistence()
-            self.analyze_accounts()
-            self.analyze_network()
-            self.analyze_webshell()
-            self.analyze_injection()
-            self.analyze_lateral_movement()
-            self.analyze_advanced()
-            self.analyze_signature()
-            self.analyze_packer()
-            self.analyze_ransomware()
-            self.analyze_browser()
-            self.analyze_artifacts()
-            self.analyze_evtx()
-            self.analyze_silverfox_rmm()
-            self.analyze_security_config()
+        self.meta = metadata(self)
+        for status in self.meta.get("collection_modules", []):
+            if status.get("status") in {"failed", "partial", "denied", "missing", "truncated"}:
+                self.warnings.append(f"采集来源 {status.get('name')} 状态 {status.get('status')}，请核查采集清单。")
+        if self.override_host:
+            if self.meta["hostname"] and self.meta["hostname"].casefold() != self.override_host.casefold():
+                raise ValueError("指定的主机名与清单不一致。")
+            self.meta["hostname"] = self.override_host
+        handlers = {
+            "processes": self.analyze_processes, "persistence": self.analyze_persistence,
+            "accounts": self.analyze_accounts, "ips": self.analyze_network,
+            "webshell": self.analyze_webshell, "injection": self.analyze_injection,
+            "lateral": self.analyze_lateral_movement, "advanced": self.analyze_advanced,
+            "signature": self.analyze_signature, "packer": self.analyze_packer,
+            "ransomware": self.analyze_ransomware, "browser": self.analyze_browser,
+            "artifact": self.analyze_artifacts, "evtx": self.analyze_evtx,
+            "silverfox": self.analyze_silverfox_rmm, "config": self.analyze_security_config,
+            "history": lambda: None,
+        }
+        self.full = not only
+        selected = {c.strip() for c in only.split(",")} if only else set(handlers)
+        unknown = selected - handlers.keys()
+        if unknown:
+            raise ValueError("未知分析模块 " + str(sorted(unknown)))
+        for key, handler in handlers.items():
+            if key in selected:
+                handler()
+                self.ran.add(key)
 
+        if _BAD_PATTERNS:
+            self.warnings.append(f"{len(_BAD_PATTERNS)} 个正则表达式未成功编译，请核对规则库。")
         self.generate_report(output_dir)
         if update_rules:
             self.update_rules()
 
         print("=" * 60)
         print("分析完成!")
-        print(f"报告位置: {output_dir}/incident_report.md")
         print("=" * 60)
 
 
 def main():
-    parser = argparse.ArgumentParser(description='应急响应取证分析工具 v2.1')
-    parser.add_argument('extracted_path', help='解压后的取证文件目录')
-    parser.add_argument('--rules', '-r', default='./rules', help='规则库目录')
-    parser.add_argument('--output', '-o', default='./report', help='报告输出目录')
-    parser.add_argument('--compare-with', '-c', help='与历史分析结果对比')
-    parser.add_argument('--only', help='仅分析指定类型 (processes,persistence,accounts,ips,webshell,injection,lateral)')
-    parser.add_argument('--export-ioc', help='导出IOC到指定文件')
-    parser.add_argument('--update-rules', action='store_true', help='显式允许将本次发现写入 rules/rules_updated.json（默认不修改规则库）')
-
-    args = parser.parse_args()
-
-    rules_path = Path(args.rules)
-    rules_path.mkdir(parents=True, exist_ok=True)
-
-    analyzer = ForensicAnalyzer(args.extracted_path, str(rules_path))
-    analyzer.run_full_analysis(args.output, args.only, args.update_rules)
+    from trial_cli import main as trial_main
+    return trial_main(ForensicAnalyzer)
 
 
-if __name__ == '__main__':
-    main()
+if __name__ == "__main__":
+    sys.exit(main())

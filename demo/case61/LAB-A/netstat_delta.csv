@@ -1,0 +1,3 @@
+﻿Local,Remote,ProcessId,Before,After,Kind,Scope
+192.0.2.10:1234,192.0.2.20:3389,45,,ESTABLISHED,new endpoint,other
+127.0.0.1:321,127.0.0.1:44,46,,ESTABLISHED,new endpoint,loopback

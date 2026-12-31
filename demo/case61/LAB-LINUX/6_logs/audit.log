@@ -1,0 +1,2 @@
+type=EXECVE msg=audit(1767430810.120:120): argc=1
+type=SYSCALL msg=audit(1767430810.120:120): pid=456 auid=1000 ses=32 exe="/usr/bin/id"

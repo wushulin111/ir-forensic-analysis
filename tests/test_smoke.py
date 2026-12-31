@@ -1,4 +1,4 @@
-"""冒烟测试：验证派生解析注册表、14 维输出与旧布局兼容。
+"""冒烟测试：验证派生解析注册表、15 维输出与旧布局兼容。
 
 用标准库构造一个最小取证包，不依赖真实的 EVTX/Prefetch 样本。
 运行：python -m unittest discover -s tests -v
@@ -114,8 +114,10 @@ class PipelineTest(unittest.TestCase):
             data = json.loads(summary_path.read_text(encoding="utf-8"))
             self.assertEqual(data["schema"], "ir-forensic-analysis-report-v2")
             dims = data["coverage"]["dimensions_complete"]
-            self.assertGreaterEqual(len(set(dims)), 14, dims)
-            self.assertIn("evtx", dims)
+            self.assertEqual(len(data["coverage"]["dimensions"]), 15)
+            self.assertTrue(data["self_check"]["json_fields_valid"], data["validation_errors"])
+            self.assertNotIn("evtx", dims)
+            self.assertEqual(data["coverage"]["dimensions"]["evtx"], "no_input")
             self.assertIn("browser", dims)
             self.assertIn("artifact", dims)
             # 任务/浏览器应产生发现

@@ -1,5 +1,6 @@
 {
-  "description": "威胁情报API配置示例 — 自动多源交叉分析 | 复制为 threat_intel.json 后填入自己的 Key",
+  "offline": true,
+  "description": "独立情报工具默认离线。试用版主分析入口不调用情报接口。",
   "sources": [
     {
       "name": "微步在线X情报社区",
