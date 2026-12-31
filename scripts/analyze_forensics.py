@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-应急响应取证分析主脚本 v6.1.2-local.1
+应急响应取证分析主脚本 v6.1.2
 覆盖 12 维检测：进程 / 持久化 / 账号 / 网络 / Webshell / 注入 / 横向 / 高级对抗 / 仿冒签名 / 打包器 / 勒索 / 浏览器取证
 读取 v5.4 采集包（含白加黑告警、签名清单、勒索扫描结果），输出 Markdown + Schema v2 JSON 摘要。
 """
@@ -2188,7 +2188,7 @@ class ForensicAnalyzer:
 - 实施最小权限原则
 
 ---
-*报告由应急响应取证分析工具 v6.1.2-local.1 自动生成*
+*报告由应急响应取证分析工具 v6.1.2 自动生成*
 """
 
         # 追加威胁情报关联结果
@@ -2346,7 +2346,7 @@ class ForensicAnalyzer:
     def run_full_analysis(self, output_dir: str, only: str = None, update_rules: bool = False):
         """运行完整分析"""
         print("=" * 60)
-        print("应急响应取证分析 v6.1.2-local.1")
+        print("应急响应取证分析 v6.1.2")
         print("=" * 60)
         print()
 

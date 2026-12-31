@@ -35,7 +35,7 @@ set -o pipefail 2>/dev/null || true
 #        | 全局变量 |
 # --------------------------------------
 
-VER="2026.12.30@whoamicheck-version 8.0.1-local.irplus.1"
+VER="2026.12.31@whoamicheck-version 8.0.1-irplus.1"
 WHOAMICHECK=${USER:-$UID}
 
 # 默认路径
@@ -81,7 +81,7 @@ _print_bar() {
     printf "${_RED}%50s${_R}\n" "[ $1 ]"
 }
 
-# 本地测试版：仅给 -q 和 -a 启用时限。所有时限均为秒。
+# 性能模式：仅给 -q 和 -a 启用独立时限。所有时限均为秒。
 _ir_init() {
     case "$1" in
         normal) IR_MODE=normal; IR_SHORT=20; IR_LONG=60; IR_PROC=75; IR_TOTAL=600; IR_PACK=300 ;;
