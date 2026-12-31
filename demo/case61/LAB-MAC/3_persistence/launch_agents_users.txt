@@ -1,1 +1,0 @@
---- /Users/demo/Library/LaunchAgents/test.plist (user: demo) ---

@@ -18,7 +18,7 @@ class LinuxRegression(unittest.TestCase):
             p=src/rel
             p.parent.mkdir(parents=True,exist_ok=True)
             p.write_text(lines,encoding='utf8')
-        subprocess.run([sys.executable,'-B',str(ROOT/'scripts/analyze_forensics.py'),str(src),'-o',str(out)],
+        subprocess.run([sys.executable,'-B',str(ROOT/'scripts/analyze_forensics.py'),'--offline',str(src),'-o',str(out)],
                        check=True,capture_output=True)
         result=json.loads((out/'report_summary.json').read_text('utf8'))
         self.assertFalse(result['validation_errors'])

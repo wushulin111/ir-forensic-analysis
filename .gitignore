@@ -40,8 +40,3 @@ assets/IR_Collect_v4.3.ps1
 
 # macOS
 .macos_*
-local_reports/
-report/
-/IR-*/
-.ir-work-*/
-_derived/

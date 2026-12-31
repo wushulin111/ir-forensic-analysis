@@ -56,7 +56,7 @@ def parse_local_users(path: Path) -> list[dict]:
                     "name": name,
                     "enabled": str(row.get("Enabled", "")).strip(),
                     "password_last_set": (row.get("PasswordLastSet") or "").strip(),
-                    "last_logon": (row.get("LastLogon") or "").strip() if "LastLogon" in row else "未采集",
+                    "last_logon": (row.get("LastLogon") or "").strip(),
                 })
     except OSError:
         pass
@@ -123,7 +123,7 @@ def analyze_accounts(extracted_dir, out_dir=None) -> dict:
     if idle:
         findings.append({
             "dimension": "account", "type": "idle_enabled_account",
-            "name": f"启用且末次登录字段为空的账号 {len(idle)} 个",
+            "name": f"启用但从未登录的账号 {len(idle)} 个",
             "evidence": "、".join(u["name"] for u in idle[:6]),
             "risk_level": "low",
             "reason": "可能是新建后门账号，也可能是服务/沙箱账号，需核对用途",

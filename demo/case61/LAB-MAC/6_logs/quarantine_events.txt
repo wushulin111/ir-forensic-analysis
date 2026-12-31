@@ -1,2 +1,0 @@
-=== /Users/demo ===
-2026-01-03 08:50:03|https://download.example.invalid/sample.zip?test=IGNORED_QUERY|org.example.Browser

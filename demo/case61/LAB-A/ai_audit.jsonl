@@ -1,4 +1,0 @@
-{"timestamp": "2026-01-03T08:59:01Z", "action": "request", "request_id": "SYNTHETIC-1"}
-{"timestamp": "2026-01-03T08:59:02Z", "action": "approval", "request_id": "SYNTHETIC-1", "approval_id": "permit-1", "decision": "approved"}
-{"timestamp": "2026-01-03T08:59:03Z", "action": "tool_call", "request_id": "SYNTHETIC-1", "approval_id": "permit-1", "tool": "Inventory", "process_guid": "demo-guid"}
-{"timestamp": "2026-01-03T08:59:04Z", "action": "tool_call", "request_id": "SYNTHETIC-1", "tool": "OptionalCheck"}

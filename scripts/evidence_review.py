@@ -1,10 +1,9 @@
-"""共享的维度登记表、评分、覆盖率与报告生成。"""
-import csv
+"""为原报告补充来源、覆盖率、独立复核页和历史关联。"""
 import html
 import json
 import re
 from pathlib import Path
-from reconstruction import EVENTS, collect_events, compare, correlate, put, read_json, snapshot, time_key
+from reconstruction import EVENTS, collect_events, compare, correlate, put, read_json, snapshot
 
 # bucket: (输出名称, --only 参数, 权重, 输入线索)
 DIMS = {
@@ -30,23 +29,6 @@ MULT = {"none": 0, "info": 0, "low": .5, "medium": 1, "high": 2, "critical": 3}
 LEVEL = {"critical": "🔴 危急", "high": "🟠 高危", "medium": "🟡 中危", "low": "🟢 低危"}
 STATUS = {"complete": "已解析对应输入", "limited": "仅有限线索", "not_run": "未运行", "no_input": "无对应输入", "missing_dep": "缺依赖",
           "error": "失败", "partial": "部分完成", "ok": "已解析", "cached": "已有解析结果"}
-
-
-def severity(item):
-    s = str(item.get("risk_level", "medium")).lower()
-    return s if s in MULT and s != "none" else "medium"
-
-
-def score_for(a):
-    total = 0
-    peak = 0
-    for key, (_, _, weight, _) in DIMS.items():
-        items = [severity(item) for item in a.findings[key]]
-        total += weight * max((MULT[s] for s in items), default=0)
-        peak = max(peak, max((RANK[s] for s in items), default=0))
-    grade = ("critical" if total >= 25 or peak >= 4 else "high" if total >= 15 or peak >= 3
-             else "medium" if total >= 5 or peak >= 2 else "low")
-    return total, LEVEL[grade], "按预案复核，先保全证据"
 
 
 def coverage_for(a):
@@ -134,7 +116,7 @@ def report_md(data, rec):
     meta, verdict, cov = data["meta"], data["verdict"], data["coverage"]
     history, diff = rec["events"], rec["comparison"]
     ref = {e["id"]: e for e in history}
-    lines = ["# 应急响应研判报告 · 6.1.1 本地测试", "",
+    lines = ["# 应急响应研判报告 · 证据复核", "",
              f"主机 **{clean(meta['hostname'])}**　平台 {meta['source_type']}　分析时间 {meta['analysis_time']}",
              f"采集时间 {clean(meta['collection_time'])}　离线分析　未执行外部查询或自动处置", "",
              f"## 规则评分 · {LEVEL[verdict['threat_level']]} · {verdict['threat_score']} 分" if verdict['score_applicable'] else "## 证据不足，暂不进行整机风险评级 · 单项发现仍须复核",
@@ -231,7 +213,7 @@ def review_index(data, history, rec):
     }
 
 
-def generate(a, output):
+def supplement(a, output, data):
     out = Path(output)
     out.mkdir(parents=True, exist_ok=True)
     from trace_review import initial,finalize
@@ -244,9 +226,6 @@ def generate(a, output):
     cov = coverage_for(a)
     rec.update(comparison=diff, gaps=gaps_for(a, cov, history, diff, ran_history))
     finalize(a,history,rec)
-    a.timeline.sort(key=time_key)
-    score, level, _ = score_for(a)
-    data = a._build_summary(score, level, cov["total_files"], cov["analyzed_files"])
     data.update(meta=a.meta, coverage=cov, reconstruction=dict(events=len(history), links=len(rec["links"]),
                 bursts=rec["bursts"], lifetimes=rec["lifetimes"], gaps=rec["gaps"], comparison=diff))
     data["trace_counts"]={k:len(a.trace[k]) for k in ("gaps","classic","requests","renames","chains","collector_bursts","launch_items","tcc")}
@@ -272,27 +251,23 @@ def generate(a, output):
         errors = ["缺少 jsonschema，未执行契约校验。"]
     data["self_check"]["json_fields_valid"] = not errors
     data["validation_errors"] = errors
-    for name, items in a.findings.items():
-        put(out / (name + ".json"), items)
-    put(out / "attack_heatmap.json", a._generate_attack_heatmap())
-    put(out / "ioc_extracted.json", a.ioc_extracted)
     put(out / "baseline.json", baseline)
     put(out / "trace_review.json",a.trace)
     put(out / "reconstruction.json", rec)
-    put(out / "report_summary.json", data)
     put(out / "ai_review_index.json", review_index(data, history, rec))
     with (out / "history.jsonl").open("w", encoding="utf-8") as f:
         for e in history:
             f.write(json.dumps(e, ensure_ascii=False) + "\n")
-    with (out / "timeline.csv").open("w", encoding="utf-8-sig", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=["timestamp", "phase", "description", "mitre_attack", "confidence", "source"])
-        writer.writeheader()
-        for row in a.timeline:
-            writer.writerow({k: "'" + v if isinstance(v, str) and v.lstrip().startswith(("=", "@", "+", "-")) else v
-                             for k, v in row.items()})
+    put(out / "parser_status.json", {k:{f:v for f,v in p.items() if f not in ("dir","summary_path")} for k,p in a.manifest.get("parsers",{}).items()})
     from report_view import render
     md = report_md(data, dict(rec, events=history))
-    (out / "incident_report.md").write_text(md, encoding="utf-8")
     (out / "incident_report.html").write_text(render(md), encoding="utf-8")
-    if errors:
-        print("报告校验未通过，请核对 validation_errors", errors[:3])
+    from trace_review import sections
+    details = sections(dict(rec, events=history),clean)
+    details.extend(["", "## 证据缺口与复核顺序", ""])
+    details.extend("- "+clean(gap) for gap in rec["gaps"])
+    details.extend(["", "## 历史事件复核", "", f"历史记录 {len(history)} 条，关联 {len(rec['links'])} 条，密集窗口 {len(rec['bursts'])} 个。详见 incident_report.html 和 history.jsonl。"])
+    if errors:details.append("报告校验未完成，请查看 validation_errors。")
+    details.extend(["","|维度|证据状态|","|---|---|"])
+    details.extend(f"|{key}|{STATUS[val]}|" for key,val in cov["dimensions"].items())
+    return "\n".join(details)+"\n"

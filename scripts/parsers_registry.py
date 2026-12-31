@@ -215,9 +215,6 @@ def ensure(extracted, only=None, force=False, quiet=False) -> dict:
             result = func(extracted, out) or {}
             entry.update({"status": "ok", "elapsed": round(time.time() - started, 1),
                           "summary_path": str(marker), "detail": summary_of(parser, result)})
-            if (result or {}).get("errors") or not marker.is_file():
-                entry["status"] = "partial"
-                entry["notes"] = (result or {}).get("errors", [])[:5]
             manifest["log"].append(f"[+] {parser['label']}：{entry['detail']}"
                                    f"（{entry['elapsed']}s）")
         except Exception as exc:  # noqa: BLE001

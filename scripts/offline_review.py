@@ -124,7 +124,7 @@ def stage(source, dest, limit):
 
 
 def main(analyzer):
-    parser = argparse.ArgumentParser(description="IR 6.1.1 本地测试 · 单主机离线分析，输入保持不变")
+    parser = argparse.ArgumentParser(description="IR 单机复核 · 单主机离线分析，输入保持不变")
     parser.add_argument("input", help="原始目录或 ZIP / TAR.GZ")
     parser.add_argument("-r", "--rules", type=Path, default=BASE / "rules")
     parser.add_argument("-o", "--output", type=Path, default=Path("report"))
@@ -179,6 +179,8 @@ def main(analyzer):
                         digest.update(block)
                 inventory['supplement']={'file':extra.name,'bytes':a.audit_path.stat().st_size,'sha256':digest.hexdigest()}
                 checks['supplement_sha256']=digest.hexdigest()
+            a.offline = True
+            a.original_source = source
             a.integrity = checks
             a.compare_with = args.compare_with
             a.override_host = args.host.strip()
@@ -201,3 +203,7 @@ def main(analyzer):
     except (ValueError, OSError, tarfile.TarError, zipfile.BadZipFile, RuntimeError) as exc:
         print("试用版未完成分析", exc, file=sys.stderr)
         return 2
+
+if __name__ == "__main__":
+    from analyze_forensics import ForensicAnalyzer
+    sys.exit(main(ForensicAnalyzer))

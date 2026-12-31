@@ -1,3 +1,0 @@
-﻿TimeUtc,Computer,Channel,Provider,EventId,RecordId,SourceFile,Kind,ProcessId,ParentProcessId,Image,ProcessGuid,ParentProcessGuid,LogonId,ActivityId,Artifact,RemoteIP,RemotePort,StartRecord,Link
-2026-01-03T09:00:00Z,LAB-A,Security,audit,4688,100,Security.evtx,start,45,16,Sample.exe,,,0x1234,,,,,,
-2026-01-03T09:00:08Z,LAB-A,Security,audit,4689,101,Security.evtx,exit,45,,Sample.exe,,,0x1234,,,,,,

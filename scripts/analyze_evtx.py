@@ -186,7 +186,6 @@ def parse_evtx(extracted_dir: Path, out_dir: Path | None = None,
             parser = evtx.PyEvtxParser(str(path))
             for record in parser.records_json():
                 if count >= max_records:
-                    summary["errors"].append(f"{path.name} 达到单文件记录上限 {max_records}")
                     break
                 count += 1
                 try:
@@ -214,7 +213,7 @@ def parse_evtx(extracted_dir: Path, out_dir: Path | None = None,
                     timestamps.append(ts)
 
                 user = (data.get("TargetUserName") or data.get("SubjectUserName")
-                        or data.get("AccountName") or data.get("User") or "")
+                        or data.get("AccountName") or "")
                 ip = data.get("IpAddress") or data.get("SourceIpAddress") or ""
                 process = data.get("NewProcessName") or data.get("ProcessName") or data.get("Image") or data.get("Application") or ""
                 command = data.get("CommandLine") or data.get("ScriptBlockText") or ""
@@ -253,13 +252,18 @@ def parse_evtx(extracted_dir: Path, out_dir: Path | None = None,
                     moment = _parse_ts(ts)
                     history = failed_events.get((user, row["ip"])) or []
                     if moment and history:
-                        recent = [m for m in history if m.tzinfo == moment.tzinfo and 0 <= (moment - m).total_seconds() <= 3600]
+                        recent = [m for m in history if abs((moment - m).total_seconds()) <= 3600]
                         if len(recent) >= 5:
                             success_after_fail.append(row)
+                if len(events) >= 20000:
+                    summary["errors"].append("达到原始导出上限 20000 条，结果可能不完整")
+                    break
         except Exception as exc:  # noqa: BLE001
             summary["errors"].append(f"{path.name}: {exc}")
         summary["files"].append({"file": path.name, "channel": channel, "records": count})
         summary["total_records"] += count
+        if len(events) >= 20000:
+            break
 
     # ---------- 检测 ----------
     detections = summary["detections"]
@@ -379,11 +383,11 @@ def parse_evtx(extracted_dir: Path, out_dir: Path | None = None,
     with open(out_dir / "evtx_events.csv", "w", encoding="utf-8-sig", newline="") as fh:
         writer = csv.DictWriter(fh, fieldnames=["timestamp", "channel", "event_id", "event",
                                                 "user", "ip", "process", "command",
-                                                "service", "image_path", "source_file", "record_id",
-                                                "computer", "logon_id", "process_guid", "parent_guid",
-                                                "pid", "parent_pid", "destination","logon_type","remote_port","source_ip","initiated","direction"])
+                                                "service", "image_path","record_id","computer","source_file","logon_id",
+                                                "process_guid","parent_guid","pid","parent_pid","destination",
+                                                "logon_type","remote_port","source_ip","initiated","direction"])
         writer.writeheader()
-        for row in events:
+        for row in events[:20000]:
             writer.writerow(row)
     (out_dir / "evtx_summary.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")

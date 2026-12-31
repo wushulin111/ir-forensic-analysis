@@ -115,10 +115,15 @@ def metadata(a):
                   "sysmon_events.csv", "evtx_events.csv", "white_black_history_alerts.csv",
                   "services_detail.csv"} or any(root.rglob("*.evtx")):
         a.source_type = "windows"
-    elif "Linux" in system or any(Path(f).name.lower() in HOST_LOGS | {"passwd.txt"} for f in a.txt_contents):
+    elif "linux" in str(m.get("os","")).lower() or "Linux" in system or any(Path(f).name.lower() in HOST_LOGS | {"passwd.txt"} for f in a.txt_contents):
         a.source_type = "linux"
     else:
         a.source_type = "unknown"
+    if a.source_type=="unknown":
+        if any(Path(f).name.lower() in {"ps_ef.txt","processes.txt","bashrc_profile.txt","ps_aux.txt"} for f in a.txt_contents):
+            a.source_type="linux"
+        elif any(Path(f).name.lower().startswith(("run_hk","tasklist","winlogon","schtasks","runonce","run.txt")) for f in a.txt_contents):
+            a.source_type="windows"
     if m.get("modules_failed") or m.get("modules_partial"):
         a.warnings.append("采集清单记录了失败或部分完成的模块，请核对 collection_manifest.json。")
     raw = field(m, "collection_time")

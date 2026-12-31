@@ -1,8 +1,0 @@
-TimeCreated,Channel,EventID,RecordID,ProcessGuid,ParentProcessGuid,Image,Destination,User,LogonId
-2026-01-02T01:00:00Z,Sysmon,1,1001,GUID-A,,Example.exe,,operator,0x1500
-2026-01-02T01:00:01Z,Sysmon,1,1002,GUID-B,GUID-A,Review.exe,,operator,0x1500
-2026-01-02T01:00:02Z,Sysmon,22,1003,GUID-B,,Review.exe,example.invalid,operator,
-2026-01-02T01:00:03Z,Sysmon,3,1004,GUID-B,,Review.exe,192.0.2.8,operator,
-2026-01-02T01:00:04Z,Sysmon,11,1005,GUID-B,,Review.exe,C:\Demo\test.txt,operator,
-2026-01-02T01:00:05Z,Sysmon,13,1006,GUID-B,,Review.exe,ExampleSetting,operator,
-2026-01-02T01:00:08Z,Sysmon,5,1007,GUID-B,,Review.exe,,operator,

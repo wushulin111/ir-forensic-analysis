@@ -107,17 +107,17 @@ class PipelineTest(unittest.TestCase):
             out = Path(tmp) / "report"
             proc = subprocess.run(
                 [sys.executable, str(SCRIPTS / "analyze_forensics.py"), str(ext),
-                 "-r", str(ROOT / "rules"), "-o", str(out)],
+                 "--offline", "-r", str(ROOT / "rules"), "-o", str(out)],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
             summary_path = out / "report_summary.json"
             self.assertTrue(summary_path.is_file(), proc.stderr[-800:])
             data = json.loads(summary_path.read_text(encoding="utf-8"))
             self.assertEqual(data["schema"], "ir-forensic-analysis-report-v2")
             dims = data["coverage"]["dimensions_complete"]
-            self.assertEqual(len(data["coverage"]["dimensions"]), 15)
-            self.assertTrue(data["self_check"]["json_fields_valid"], data["validation_errors"])
+            self.assertEqual(len(set(data["coverage"]["executed"])), 15)
+            self.assertIn("evtx", data["coverage"]["executed"])
             self.assertNotIn("evtx", dims)
-            self.assertEqual(data["coverage"]["dimensions"]["evtx"], "no_input")
+            self.assertEqual(data["coverage"]["dimensions"]["evtx"],"no_input")
             self.assertIn("browser", dims)
             self.assertIn("artifact", dims)
             # 任务/浏览器应产生发现

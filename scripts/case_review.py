@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 from reconstruction import read_json, put
-from trial_report import clean
+from evidence_review import clean
 from report_view import render
 
 def address(text):
@@ -113,7 +113,7 @@ def make_case(docs,dest):
     with (dest/'case_timeline.jsonl').open('w',encoding='utf-8') as f:
         for e in timeline:f.write(json.dumps(e,ensure_ascii=False)+'\n')
     put(dest/'case_summary.json',case)
-    lines=['# 多主机联合复核 · 6.1.1','',
+    lines=['# 多主机联合复核','',
            f"主机 {len(docs)} 台　UTC 事件 {len(timeline)} 条　跨机候选 {len(case['connections'])} 组　跨机请求编号 {len(case['ai_requests'])} 个",
            '> 双端记录说明存在可核对的关联。请先排除跳板机、NAT、时钟偏差和授权运维，不据此认定横向入侵。','',
            '## 证据包与缺口','|主机|登记地址|历史事件|缺口提示数|报告目录|','|---|---|---|---|---|']
@@ -159,7 +159,7 @@ def run_case(inputs,output,host_ips=()):
         docs=[]
         for i,p in enumerate(paths,1):
             folder=d/f'host-{i:02d}'
-            cmd=[sys.executable,'-B',str(Path(__file__).with_name('analyze_forensics.py')),str(p),'-o',str(folder)]
+            cmd=[sys.executable,'-B',str(Path(__file__).with_name('offline_review.py')),str(p),'-o',str(folder)]
             subprocess.run(cmd,check=True)
             data=read_json(folder/'report_summary.json')
             manual=sorted(supplied.pop(data['meta']['hostname'].strip().casefold(),set()))

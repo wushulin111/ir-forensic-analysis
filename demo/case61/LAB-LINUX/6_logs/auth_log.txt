@@ -1,3 +1,0 @@
-2026-01-03T09:00:01Z LAB-LINUX sshd[456]: Accepted publickey for analyst from 192.0.2.10 port 55
-2026-01-03T09:00:02Z LAB-LINUX sudo: analyst : TTY=1 ; COMMAND=/usr/bin/id
-Jan  3 09:01:00 LAB-LINUX sshd[321]: Failed password for test from 192.0.2.10 port 11

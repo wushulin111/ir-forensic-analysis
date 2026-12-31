@@ -1,5 +1,5 @@
 """Offline collector 5.4.0.5 and PS2 1.1 inputs. Never follow paths found in evidence."""
-from collections import Counter, defaultdict
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 import csv
@@ -11,7 +11,7 @@ import struct
 from urllib.parse import urlsplit
 from reconstruction import field
 
-GAPS = {'limited','timeout','partial','denied','unsupported','unavailable','truncated','disabled','failed',
+GAPS = {'failed_or_partial','limited','timeout','partial','denied','unsupported','unavailable','truncated','disabled','failed',
         'locked','skipped','timeout_or_killed','budget_skipped','quick_skipped','nonzero','pipe_closed',
         'missing','error','not_found','access_denied'}
 OLD = {'528':'登录成功','529':'登录失败','540':'网络登录','538':'注销','592':'进程创建',
@@ -112,7 +112,7 @@ def extras(a, append):
     def add(row, path, n):
         return append(row,str(path),n)
     for path in sorted(root.rglob('*')):
-        if not path.is_file() or '_derived' in path.parts:
+        if not path.is_file() or '_derived' in path.relative_to(root).parts:
             continue
         rel=path.relative_to(root).as_posix()
         key=path.name.lower()
@@ -140,6 +140,12 @@ def extras(a, append):
             a.warnings.append(f'{rel} 为经典事件摘要，可能只含最近 2000 条。')
         if key in ('ai_audit.jsonl','ai_audit.csv','gateway_audit.jsonl','agent_audit.jsonl'):
             read_ai(path,rel,a,add)
+        if key=='manifest.txt' and a.source_type=='macos':
+            with path.open(encoding="utf-8-sig",errors="replace") as stream:
+                for line in stream:
+                    values=line.strip().split(" | ",3)
+                    if len(values)==4 and values[2] in ("ok","partial","failed_or_partial","failed"):
+                        status(a,values[1],values[2],None,None,rel)
         if key=='collection_timing.tsv':
             with path.open(encoding='utf-8-sig',errors='replace',newline='') as f:
                 for row in csv.DictReader(f,delimiter='\t'):

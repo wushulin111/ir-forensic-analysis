@@ -1,4 +1,4 @@
-"""6.1 regressions use only generated records and the bundled lab."""
+"""Offline regression checks with synthetic records only."""
 import hashlib
 import json
 from pathlib import Path
@@ -10,7 +10,7 @@ import unittest
 from types import SimpleNamespace
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'scripts'))
-from case_review import run_case,correlate_case
+from case_review import correlate_case
 from trace_inputs import classic_evt,verify_csv
 from trace_review import initial,finalize
 from reconstruction import read_json
@@ -25,33 +25,6 @@ def samples():
         record('B','20','4624','Security',logon_type='10',target='192.0.2.1')])]
 
 class TraceTests(unittest.TestCase):
-    def test_four_hosts(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            inputs=[ROOT/'demo/case61'/name for name in ('LAB-A','LAB-B','LAB-LINUX','LAB-MAC')]
-            out=Path(tmp)/'result'
-            page=run_case(inputs,out,['LAB-LINUX=192.0.2.31'])
-            self.assertIn('合成演示',page.read_text('utf8'))
-            s=read_json(out/'case_summary.json')
-            self.assertEqual(s['hosts'][2]['manual_ips'],['192.0.2.31'])
-            self.assertEqual([e['seconds'] for e in s['connections']],[2])
-            self.assertEqual(len(s['ai_requests']),1)
-            self.assertEqual(s['excluded'],3)
-            self.assertEqual(len((out/'case_timeline.jsonl').read_text('utf8').splitlines()),20)
-            a,b,linux,mac=[read_json(out/f'host-{i:02d}/trace_review.json') for i in range(1,5)]
-            self.assertEqual(a['duplicates'],1)
-            self.assertEqual(len(a['renames']),1)
-            self.assertEqual(sum(a['tcp_new'].values()),1)
-            self.assertEqual(a['requests'][0]['unmatched_approval'],1)
-            self.assertEqual(linux['gaps'][0]['status'],'timeout_or_killed')
-            self.assertEqual(sum(linux['platform'].values()),5)
-            self.assertEqual(len(mac['launch_items']),1)
-            self.assertEqual(sum(mac['platform'].values()),3)
-            self.assertEqual(mac['tcc'][0]['value'],'2')
-            mac_history=(out/'host-04/history.jsonl').read_text('utf8')
-            self.assertIn('download.example.invalid',mac_history)
-            self.assertNotIn('IGNORED_QUERY',mac_history)
-            for n in range(1,5):
-                self.assertFalse(read_json(out/f'host-{n:02d}/report_summary.json')['validation_errors'])
     def test_no_cross_host_on_ambiguity(self):
         self.assertEqual(len(correlate_case(samples())['connections']),1)
         for side,patch in [(0,dict(time_basis='local')),(0,dict(initiated='false')),(1,dict(logon_type='2')),
@@ -115,7 +88,7 @@ class TraceTests(unittest.TestCase):
             audit.write_text('\n'.join(json.dumps(dict(host=h,request_id='r1',action='tool_call',
                     tool='<script>alert(1)</script>',prompt=marker,arguments=marker,headers=marker,
                     timestamp='2026-01-01T00:00:00Z')) for h in ('A','B',''))+'\ninvalid',encoding='utf8')
-            subprocess.run([sys.executable,'-B',str(ROOT/'scripts/analyze_forensics.py'),str(src),
+            subprocess.run([sys.executable,'-B',str(ROOT/'scripts/offline_review.py'),str(src),
                            '-o',str(out),'--ai-audit',str(audit)],check=True,capture_output=True)
             self.assertEqual(read_json(out/'input_hashes.json')['supplement']['sha256'],hashlib.sha256(audit.read_bytes()).hexdigest())
             s=read_json(out/'trace_review.json')

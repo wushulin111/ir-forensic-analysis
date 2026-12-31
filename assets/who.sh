@@ -35,7 +35,7 @@ set -o pipefail 2>/dev/null || true
 #        | 全局变量 |
 # --------------------------------------
 
-VER="2026.12.30@whoamicheck-version 8.0.1-local.irplus.2"
+VER="2026.12.30@whoamicheck-version 8.0.1-local.irplus.1"
 WHOAMICHECK=${USER:-$UID}
 
 # 默认路径
@@ -1679,7 +1679,7 @@ fk_irpack() {
         return 3
     fi
     if (( IR_SKIPPED )); then echo "按快速模式计划跳过 $IR_SKIPPED 项，非全量。"; fi
-    if [[ $IR_MODE == quick ]]; then echo "快速采集仅核验指定软件包及最近 3000 条中的日志匹配，请核对 limited 状态。"; fi
+    if [[ $IR_MODE == quick ]]; then echo "快速模式仅核验指定软件包和最近 3000 条日志的匹配项，请核对 limited 状态。"; fi
     if (( IR_OTHER )); then echo "归档已校验，部分命令非零，需查看 collection_timing.tsv。"; fi
     if (( IR_TRUNCATED )); then echo "归档已校验，有 $IR_TRUNCATED 项管道输出被主动截断，请核对 collection_timing.tsv 中 pipe_closed。"; fi
     return 0
