@@ -1,4 +1,4 @@
-﻿---
+---
 name: ir-forensic-analysis
 description: >
   应急响应取证分析。自动解压分析 Linux/Windows 取证包（IR.tar.gz / IR.zip），
@@ -7,12 +7,15 @@ description: >
 license: MIT
 metadata:
   author: OpenClaw
-  version: "5.12.0"
+  version: "6.1.2-local.1"
+  date: "2026-12-31"
   category: security-forensics
   language: zh-CN
 ---
 
 # 应急响应取证分析 Skill
+
+> 当前版本：`6.1.2-local.1`，发布日期：2026-12-31，状态：本地测试版。
 
 ## 分析能力（14 个检测维度）
 

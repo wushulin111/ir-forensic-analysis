@@ -1,10 +1,21 @@
-﻿# ir-forensic-analysis
+# ir-forensic-analysis
 
 > 应急响应取证分析 Skill — 静态取证包深度分析，覆盖 15 大检测维度，支持多源威胁情报自动交叉分析 + MITRE ATT&CK 映射 + 因果链攻击路径复盘
 
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-[![Skill](https://img.shields.io/badge/skill-5.12.0-blue)](CHANGELOG.md)
-[![Collector](https://img.shields.io/badge/collector-5.4.0-green)](CHANGELOG.md)
+[![Skill](https://img.shields.io/badge/skill-6.1.2--local.1-blue)](CHANGELOG.md)
+[![Collector](https://img.shields.io/badge/collector-5.4.0.5-green)](CHANGELOG.md)
+
+## v6.1.2-local.1（2026-12-31，本地测试版）
+
+本版将证据复核、覆盖率、时间线、关联与缺口分析整合进主分析流程，并保留安全离线入口：
+
+- 原始目录分析：`python scripts/analyze_forensics.py --offline <目录> -o <报告目录>`
+- 压缩包/完整性校验入口：`python scripts/offline_review.py <取证包或目录> -o <新报告目录>`
+- 保留来源识别、认证事件去重、多主机关联、AI审计脱敏和报告结构校验
+- 精简试验性trial包装、演示和启动器，详见 [CHANGELOG.md](CHANGELOG.md)
+
+> 本次发布未修改 `assets/IR_Collect_v5.4.ps1` 或 `assets/IR_Collect_PS2.ps1`；Windows采集器沿用仓库既有版本。
 
 ## 简介
 
@@ -17,7 +28,7 @@
 - **威胁情报模块** — 多源自动交叉分析（微步/OTX/URLhaus/VT/CVERC/AbuseIPDB/Pulsedive/URLScan/ThreatFox 等）
 - **检测规则库** — JSON + YARA，含银狐专项 40 条规则 / 28889 恶意域名 / 452 IP / 51 哈希
 
-## v5.12 更新说明（当前发布）
+## v5.12 更新说明（历史版本）
 
 - **银狐 2026Q4 合法签名远控检测**：依据科恩实验室报告，检测重心从哈希/签名转向**包装结构与配置**
 - 采集器新增 5 类排查：LSA 认证包注入 / 凭据提供程序伪装 / 伪装服务（Rd_Service、版本号服务名）/ 成对不透明载荷（patch.dat+patch.resources）/ 静默 MSI 安装
